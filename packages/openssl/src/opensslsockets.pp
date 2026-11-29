@@ -75,6 +75,7 @@ Type
     function Close : Boolean; override;
     function Accept : Boolean; override;
     function Shutdown(BiDirectional : Boolean): boolean; override;
+    // Writes Count bytes; -1 with LastError EsockEWOULDBLOCK when Socket.IOTimeout passes without progress
     function Send(Const Buffer; Count: Integer): Integer; override;
     function Recv(Const Buffer; Count: Integer): Integer; override;
     function BytesAvailable: Integer; override;
@@ -119,11 +120,73 @@ implementation
 
 {$IFDEF FPC_DOTTEDUNITS}
 uses
-  System.Net.FPSockets;
+  {$ifdef unix}UnixApi.Base,{$endif} System.Net.FPSockets;
 {$ELSE FPC_DOTTEDUNITS}
 uses
-  fpsockets;
+  {$ifdef unix}BaseUnix,{$endif} fpsockets;
 {$ENDIF FPC_DOTTEDUNITS}
+
+{$if defined(unix) and not declared(SO_NOSIGPIPE) and declared(FpSigTimedWait)}
+{$define SIGPIPEGUARD}
+{$endif}
+
+type
+  TSigPipeGuard = record
+    Active: Boolean;
+    WasBlocked: Boolean;
+{$ifdef SIGPIPEGUARD}
+    OldMask: TSigSet;
+{$endif}
+  end;
+
+
+// Blocks SIGPIPE in the calling thread when TSocketHandler.HandleSigPipe is hspLocal
+procedure EnterSigPipeGuard(out aGuard: TSigPipeGuard);
+{$ifdef SIGPIPEGUARD}
+var
+  lSet: TSigSet;
+{$endif}
+begin
+  aGuard.Active:=False;
+  aGuard.WasBlocked:=False;
+{$ifdef SIGPIPEGUARD}
+  if TSocketHandler.HandleSigPipe<>hspLocal then
+    Exit;
+  fpSigEmptySet(lSet);
+  fpSigAddSet(lSet,SIGPIPE);
+  aGuard.Active:=FpSigProcMask(SIG_BLOCK,@lSet,@aGuard.OldMask)=0;
+  aGuard.WasBlocked:=aGuard.Active and (fpSigIsMember(aGuard.OldMask,SIGPIPE)=1);
+{$endif}
+end;
+
+
+// Takes a SIGPIPE raised since EnterSigPipeGuard, unless the caller had SIGPIPE blocked already,
+// and restores the signal mask of the calling thread
+procedure LeaveSigPipeGuard(const aGuard: TSigPipeGuard);
+{$ifdef SIGPIPEGUARD}
+var
+  lSet: TSigSet;
+  lZero: TTimeSpec;
+  lErrno: cint;
+{$endif}
+begin
+{$ifdef SIGPIPEGUARD}
+  if not aGuard.Active then
+    Exit;
+  lErrno:=fpGetErrno;
+  if not aGuard.WasBlocked then
+    begin
+    fpSigEmptySet(lSet);
+    fpSigAddSet(lSet,SIGPIPE);
+    lZero.tv_sec:=0;
+    lZero.tv_nsec:=0;
+    FpSigTimedWait(lSet,nil,@lZero);
+    end;
+  FpSigProcMask(SIG_SETMASK,@aGuard.OldMask,nil);
+  fpSetErrno(lErrno);
+{$endif}
+end;
+
 
 { TSocketHandler }
 Resourcestring
@@ -262,6 +325,7 @@ var
   lHost: AnsiString;
   lSet1Host: Integer;
   lCheckAfter: Boolean;
+  lGuard: TSigPipeGuard;
 
 begin
   lCheckAfter:=False;
@@ -289,7 +353,14 @@ begin
          Result:=CheckSSL(lSet1Host);
        end;
      if Result then
-       Result:=CheckSSL(FSSL.Connect);
+       begin
+       EnterSigPipeGuard(lGuard);
+       try
+         Result:=CheckSSL(FSSL.Connect);
+       finally
+         LeaveSigPipeGuard(lGuard);
+       end;
+       end;
      if Result and lCheckAfter then
        Result:=VerifyPeerHost(lHost);
      //if Result and VerifyPeerCert then
@@ -549,7 +620,13 @@ begin
       DoneContext;
       raise ESSL.Create(SErrCouldNotCreateSelfSignedCertificate);
       end;
-   if Not InitSSLKeys then
+   try
+     Result:=InitSSLKeys;
+   except
+     DoneContext;
+     raise;
+   end;
+   if Not Result then
      begin
      DoneContext;
      raise ESSL.Create(SErrCouldNotInitSSLKeys);
@@ -578,13 +655,23 @@ end;
 
 function TOpenSSLSocketHandler.Accept: Boolean;
 
+var
+  lGuard: TSigPipeGuard;
+
 begin
   Result:=InitContext(True);
   if Result then
     begin
     Result:=CheckSSL(FSSL.setfd(Socket.Handle));
     if Result then
-      Result:=CheckSSL(FSSL.Accept);
+      begin
+      EnterSigPipeGuard(lGuard);
+      try
+        Result:=CheckSSL(FSSL.Accept);
+      finally
+        LeaveSigPipeGuard(lGuard);
+      end;
+      end;
     end;
   // RFC 9113 §9.2.2 (Story 4.5): a negotiated h2 connection MUST meet the cipher
   // floor; otherwise refuse it (INADEQUATE_SECURITY-class). The (version,cipher)
@@ -610,9 +697,11 @@ function TOpenSSLSocketHandler.Shutdown(BiDirectional : Boolean): boolean;
 
 var
   r : integer;
+  lGuard: TSigPipeGuard;
 
 begin
   EnterCriticalSection(FLock);
+  EnterSigPipeGuard(lGuard);
   try
     // Shutdown runs on a blocking socket
     SetNonBlockingIO(False);
@@ -635,6 +724,7 @@ begin
     If Result then
       Result:=DoneContext;
   finally
+    LeaveSigPipeGuard(lGuard);
     LeaveCriticalSection(FLock);
   end;
 end;
@@ -643,10 +733,14 @@ function TOpenSSLSocketHandler.Send(Const Buffer; Count: Integer): Integer;
 
 var
   e: integer;
+  lDeadline: QWord;
+  lCheck: TSocketStates;
+  lGuard: TSigPipeGuard;
 
 begin
   repeat
     EnterCriticalSection(FLock);
+    EnterSigPipeGuard(lGuard);
     try
       if not Assigned(FSSL) then
         Exit(-1);
@@ -659,12 +753,24 @@ begin
           Result:=0;
         end;
     finally
+      LeaveSigPipeGuard(lGuard);
       LeaveCriticalSection(FLock);
     end;
-    if (e=SSL_ERROR_WANT_READ) then
-      WaitForSocket([sosCanRead],0)
-    else if (e=SSL_ERROR_WANT_WRITE) then
-      WaitForSocket([sosCanWrite],0);
+    if e in [SSL_ERROR_WANT_READ,SSL_ERROR_WANT_WRITE] then
+      begin
+      if e=SSL_ERROR_WANT_READ then
+        lCheck:=[sosCanRead]
+      else
+        lCheck:=[sosCanWrite];
+      // Timeout per wait, as SO_SNDTIMEO on a blocking socket
+      lDeadline:=DeadlineFromTimeout;
+      if not WaitForSocket(lCheck,lDeadline) then
+        begin
+        SetIOError(SSL_ERROR_SYSCALL);
+        FLastError:=EsockEWOULDBLOCK;
+        Exit(-1);
+        end;
+      end;
   until Not (e in [SSL_ERROR_WANT_READ,SSL_ERROR_WANT_WRITE]);
 end;
 
@@ -674,11 +780,13 @@ var
   e: integer;
   lDeadline: QWord;
   lCheck: TSocketStates;
+  lGuard: TSigPipeGuard;
 
 begin
   lDeadline:=DeadlineFromTimeout;
   repeat
     EnterCriticalSection(FLock);
+    EnterSigPipeGuard(lGuard);
     try
       if not Assigned(FSSL) then
         Exit(0);
@@ -694,6 +802,7 @@ begin
           Result:=0;
         end;
     finally
+      LeaveSigPipeGuard(lGuard);
       LeaveCriticalSection(FLock);
     end;
     if e in [SSL_ERROR_WANT_READ,SSL_ERROR_WANT_WRITE] then

@@ -109,11 +109,18 @@ begin
       end;
 
 
+    T:=P.Targets.AddUnit('markdown.codehighlight.pas');
+    with T.Dependencies do
+      begin
+      AddUnit('markdown.utils');
+      end;
+
     T:=P.Targets.AddUnit('markdown.render.pas');
     with T.Dependencies do
       begin
       AddUnit('markdown.elements');
       AddUnit('markdown.utils');
+      AddUnit('markdown.codehighlight');
       end;
 
     T:=P.Targets.AddUnit('markdown.htmlrender.pas');
@@ -122,6 +129,7 @@ begin
       AddUnit('markdown.elements');
       AddUnit('markdown.utils');
       AddUnit('markdown.render');
+      AddUnit('markdown.codehighlight');
       end;
 
     T:=P.Targets.AddUnit('markdown.latexrender.pas');
@@ -130,6 +138,7 @@ begin
       AddUnit('markdown.elements');
       AddUnit('markdown.utils');
       AddUnit('markdown.render');
+      AddUnit('markdown.codehighlight');
       end;
 
     T:=P.Targets.AddUnit('markdown.fpdocrender.pas');
@@ -146,6 +155,7 @@ begin
       AddUnit('markdown.elements');
       AddUnit('markdown.htmlentities');
       AddUnit('markdown.render');
+      AddUnit('markdown.codehighlight');
       end;
 
     T:=P.Targets.AddUnit('markdown.ansirender.pas',P.OSes-NoAnsiOSes);
@@ -154,6 +164,7 @@ begin
       AddUnit('markdown.elements');
       AddUnit('markdown.htmlentities');
       AddUnit('markdown.render');
+      AddUnit('markdown.codehighlight');
       end;
 
     P.ExamplePath.Add('demo');

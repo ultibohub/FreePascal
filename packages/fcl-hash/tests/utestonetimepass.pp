@@ -24,6 +24,10 @@ type
     Procedure TestGenDiffers;
     Procedure TestGenIndependentOfRandSeed;
     Procedure TestGenCallback;
+    Procedure TestValidateRFC6238;
+    Procedure TestHOTPRFC4226;
+    Procedure TestHOTP64BitCounter;
+    Procedure TestValidateWindow;
   end;
 
 implementation
@@ -157,6 +161,91 @@ begin
   CountingBytes(lExpected);
   AssertEquals('the secret is made from the callback bytes', Base32.Encode(lExpected),
     TOTPSharedSecret(@CountingBytes));
+end;
+
+
+procedure TTestOnetimePass.TestHOTPRFC4226;
+
+const
+  // RFC 4226 appendix D: secret '12345678901234567890', counters 0..9
+  RFCSecret = 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ';
+  Tokens: array[0..9] of LongInt = (755224, 287082, 359152, 969429, 338314, 254676, 287922, 162583, 399871, 520489);
+
+var
+  I: Integer;
+
+begin
+  for I:=0 to High(Tokens) do
+    AssertEquals('HOTP token for counter '+IntToStr(I),Tokens[I],HOTPCalculateToken(RFCSecret,I));
+end;
+
+
+procedure TTestOnetimePass.TestHOTP64BitCounter;
+
+const
+  // RFC 4226 secret '12345678901234567890'; tokens computed with Python hmac/hashlib
+  RFCSecret = 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ';
+  Counters: array[0..3] of Int64 = (2147483648, 4294967297, 1099511627783, 4611686018427387904);
+  Tokens: array[0..3] of LongInt = (197202, 108930, 658338, 109307);
+
+var
+  I: Integer;
+
+begin
+  for I:=0 to High(Counters) do
+    AssertEquals('HOTP token for counter '+IntToStr(Counters[I]),Tokens[I],HOTPCalculateToken(RFCSecret,Counters[I]));
+end;
+
+
+procedure TTestOnetimePass.TestValidateWindow;
+
+const
+  RFCSecret = 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ';
+  UnixTime = 1111111111;
+
+var
+  lCounter: LongInt;
+  lStep: Int64;
+
+begin
+  lStep:=UnixTime div 30;
+  lCounter:=12345;
+  AssertTrue('Token of the next step with window 1',
+             TOTPValidate(RFCSecret,HOTPCalculateToken(RFCSecret,lStep+1),1,UnixTime,lCounter));
+  AssertEquals('Counter is the matching step',lStep+1,lCounter);
+  AssertFalse('Token of the next step with window 0',
+              TOTPValidate(RFCSecret,HOTPCalculateToken(RFCSecret,lStep+1),0,UnixTime,lCounter));
+  AssertEquals('Counter after failure is the last step tried plus 1',lStep+1,lCounter);
+  AssertFalse('Negative window',
+              TOTPValidate(RFCSecret,HOTPCalculateToken(RFCSecret,lStep),-1,UnixTime,lCounter));
+  AssertEquals('Counter for a negative window is the current step',lStep,lCounter);
+end;
+
+
+procedure TTestOnetimePass.TestValidateRFC6238;
+
+const
+  // RFC 6238 appendix B, SHA-1: secret '12345678901234567890', last 6 digits of the 8 digit tokens
+  RFCSecret = 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ';
+  Times: array[0..5] of Int64 = (59, 1111111109, 1111111111, 1234567890, 2000000000, 20000000000);
+  Tokens: array[0..5] of LongInt = (287082, 081804, 050471, 005924, 279037, 353130);
+
+var
+  I: Integer;
+  lCounter: LongInt;
+
+begin
+  for I:=0 to High(Times) do
+    begin
+    lCounter:=0;
+    AssertTrue('Token at Unix time '+IntToStr(Times[I]),TOTPValidate(RFCSecret,Tokens[I],0,Times[I],lCounter));
+    AssertEquals('Time step at Unix time '+IntToStr(Times[I]),Times[I] div 30,lCounter);
+    AssertFalse('Other token at Unix time '+IntToStr(Times[I]),TOTPValidate(RFCSecret,(Tokens[I]+1) mod 1000000,0,Times[I],lCounter));
+    end;
+  lCounter:=0;
+  AssertTrue('Token at the 2038 Longint limit',
+             TOTPValidate(RFCSecret,HOTPCalculateToken(RFCSecret,2147483648 div 30),1,2147483648,lCounter));
+  AssertEquals('Time step at the 2038 Longint limit',2147483648 div 30,lCounter);
 end;
 
 

@@ -109,6 +109,8 @@ type
   TTestLists = class(TBlockTestCase)
   private
     function TestList(const Msg, Source: TMarkdownString; aListCount, aListItemCount: Integer): TMarkDownListBlock;
+    // Parse aSource and check the Loose flag of the list that is the first document block.
+    procedure TestLoose(const aMsg, aSource: TMarkdownString; aLoose: Boolean);
   published
     procedure TestUnorderedList;
     procedure TestOrderedList;
@@ -133,6 +135,31 @@ type
     procedure TestItemContentIndentThematicBreak;
     procedure TestItemContentIndentWideMarker;
     procedure TestItemTwoParagraphsAreLoose;
+    procedure TestBlankBetweenItemsIsLoose;
+    procedure TestBlankBetweenOrderedItemsIsLoose;
+    procedure TestBlankAfterEmptyItemIsLoose;
+    procedure TestBlankBeforeNestedListIsLoose;
+    procedure TestBlankBeforeCodeInItemIsLoose;
+    procedure TestBlocksWithoutBlankAreTight;
+    procedure TestBlankInsideCodeIsTight;
+    procedure TestBlankInsideItemQuoteIsTight;
+    procedure TestTrailingBlankIsTight;
+    procedure TestNestedListsLoose;
+    procedure TestQuotedListLoose;
+    procedure TestQuotedListTight;
+    // A blank line inside a nested item does not end it when the next line continues it.
+    procedure TestNestedItemBlankThenText;
+    procedure TestNestedOrderedItemBlankThenText;
+    procedure TestNestedItemsBlankBetween;
+    procedure TestNestedOrderedItemsBlankBetween;
+    procedure TestNestedItemBlankThenOuterText;
+    procedure TestQuotedNestedItemBlankThenText;
+    // Ordered lists nest to any depth.
+    procedure TestOrderedThreeLevels;
+    procedure TestOrderedFourLevels;
+    procedure TestMixedThreeLevels;
+    procedure TestQuotedOrderedThreeLevels;
+    procedure TestNestedOrderedItemIndentedCode;
     // Blocks starting inside an indented item are recognised and lose that indentation.
     procedure TestItemHeading;
     procedure TestItemQuote;
@@ -864,6 +891,16 @@ begin
 
 end;
 
+
+procedure TTestLists.TestLoose(const aMsg, aSource: TMarkdownString; aLoose: Boolean);
+
+begin
+  SetupParser(aSource);
+  AssertTrue(aMsg+': first block is a list',FDoc.Blocks[0] is TMarkDownListBlock);
+  AssertEquals(aMsg,aLoose,(FDoc.Blocks[0] as TMarkDownListBlock).Loose);
+end;
+
+
 procedure TTestLists.TestNestedList2;
 
 var
@@ -1082,6 +1119,7 @@ begin
   AssertTrue('Block is a list', Doc.Blocks[0] is TMarkDownListBlock);
   List := Doc.Blocks[0] as TMarkDownListBlock;
   AssertEquals('Loose list should still have 2 items', 2, List.Blocks.Count);
+  AssertTrue('List is loose', List.Loose);
 end;
 
 procedure TTestLists.TestLazyContinuationPreserved;
@@ -1167,6 +1205,278 @@ begin
   SetupParser('-   one'#10#10'    continued');
   List := Doc.Blocks[0] as TMarkDownListBlock;
   AssertTrue('An item holding two paragraphs makes the list loose', List.Loose);
+end;
+
+
+procedure TTestLists.TestBlankBetweenItemsIsLoose;
+
+begin
+  TestLoose('A blank line between two items makes the list loose','- a'#10'- b'#10#10'- c',True);
+end;
+
+
+procedure TTestLists.TestBlankBetweenOrderedItemsIsLoose;
+
+begin
+  TestLoose('A blank line between two ordered items makes the list loose','1. a'#10#10'2. b',True);
+end;
+
+
+procedure TTestLists.TestBlankAfterEmptyItemIsLoose;
+
+begin
+  TestLoose('A blank line after an empty item makes the list loose','* a'#10'*'#10#10'* c',True);
+end;
+
+
+procedure TTestLists.TestBlankBeforeNestedListIsLoose;
+
+begin
+  TestLoose('A blank line between the text and the nested list of an item makes the list loose','- a'#10#10'  - b',True);
+end;
+
+
+procedure TTestLists.TestBlankBeforeCodeInItemIsLoose;
+
+begin
+  TestLoose('A blank line before a code block in an item makes the list loose','- a'#10#10'  ```'#10'  code'#10'  ```'#10'- b',True);
+end;
+
+
+procedure TTestLists.TestBlocksWithoutBlankAreTight;
+
+begin
+  TestLoose('Two blocks of an item without a blank line between them keep the list tight','- # Heading'#10'  text'#10'- b',False);
+end;
+
+
+procedure TTestLists.TestBlankInsideCodeIsTight;
+
+begin
+  TestLoose('Blank lines inside a fenced code block keep the list tight','- a'#10'- ```'#10'  b'#10#10#10'  ```'#10'- c',False);
+end;
+
+
+procedure TTestLists.TestBlankInsideItemQuoteIsTight;
+
+begin
+  TestLoose('A blank quote line inside an item keeps the list tight','* a'#10'  > b'#10'  >'#10'* c',False);
+end;
+
+
+procedure TTestLists.TestTrailingBlankIsTight;
+
+begin
+  TestLoose('A blank line after the last item keeps the list tight','- a'#10'- b'#10#10'after',False);
+end;
+
+
+procedure TTestLists.TestNestedListsLoose;
+
+var
+  lOuter : TMarkDownListBlock;
+
+begin
+  TestLoose('A blank line between outer items makes the outer list loose','- a'#10'  - b'#10'  - c'#10#10'- d'#10'  - e'#10'  - f',True);
+  lOuter:=FDoc.Blocks[0] as TMarkDownListBlock;
+  AssertFalse('First inner list stays tight',(lOuter.Blocks[0].Children[1] as TMarkDownListBlock).Loose);
+  AssertFalse('Second inner list stays tight',(lOuter.Blocks[1].Children[1] as TMarkDownListBlock).Loose);
+end;
+
+
+procedure TTestLists.TestQuotedListLoose;
+
+var
+  lQuote : TMarkDownQuoteBlock;
+
+begin
+  SetupParser('> - a'#10'>'#10'> - b');
+  lQuote:=FDoc.Blocks[0] as TMarkDownQuoteBlock;
+  AssertTrue('A blank quote line between items makes the quoted list loose',(lQuote.Blocks[0] as TMarkDownListBlock).Loose);
+end;
+
+
+procedure TTestLists.TestQuotedListTight;
+
+var
+  lQuote : TMarkDownQuoteBlock;
+
+begin
+  SetupParser('> - a'#10'> - b'#10'>'#10'> after');
+  lQuote:=FDoc.Blocks[0] as TMarkDownQuoteBlock;
+  AssertFalse('A blank quote line after the last item keeps the quoted list tight',(lQuote.Blocks[0] as TMarkDownListBlock).Loose);
+end;
+
+
+procedure TTestLists.TestNestedItemBlankThenText;
+
+var
+  lOuter,lInner : TMarkDownListBlock;
+
+begin
+  SetupParser('- a'#10'  - b'#10#10'    c'#10'- d');
+  lOuter:=FDoc.Blocks[0] as TMarkDownListBlock;
+  AssertEquals('Outer list has 2 items',2,lOuter.Blocks.Count);
+  AssertEquals('First outer item has text and nested list',2,lOuter.Blocks[0].ChildCount);
+  lInner:=lOuter.Blocks[0].Children[1] as TMarkDownListBlock;
+  AssertEquals('Nested item has 2 paragraphs',2,lInner.Blocks[0].ChildCount);
+  AssertEquals('Second paragraph of nested item','c',lInner.Blocks[0].Children[1].PlainText);
+  AssertFalse('Outer list is tight',lOuter.Loose);
+  AssertTrue('Nested list is loose',lInner.Loose);
+end;
+
+
+procedure TTestLists.TestNestedOrderedItemBlankThenText;
+
+var
+  lOuter,lInner : TMarkDownListBlock;
+
+begin
+  SetupParser('1. a'#10'   1. b'#10#10'      c'#10'2. d');
+  lOuter:=FDoc.Blocks[0] as TMarkDownListBlock;
+  AssertEquals('Outer list has 2 items',2,lOuter.Blocks.Count);
+  AssertEquals('First outer item has text and nested list',2,lOuter.Blocks[0].ChildCount);
+  lInner:=lOuter.Blocks[0].Children[1] as TMarkDownListBlock;
+  AssertEquals('Nested item has 2 paragraphs',2,lInner.Blocks[0].ChildCount);
+  AssertEquals('Second paragraph of nested item','c',lInner.Blocks[0].Children[1].PlainText);
+end;
+
+
+procedure TTestLists.TestNestedItemsBlankBetween;
+
+var
+  lOuter,lInner : TMarkDownListBlock;
+
+begin
+  SetupParser('- a'#10'  - b'#10#10'  - c');
+  lOuter:=FDoc.Blocks[0] as TMarkDownListBlock;
+  AssertEquals('First outer item has text and one nested list',2,lOuter.Blocks[0].ChildCount);
+  lInner:=lOuter.Blocks[0].Children[1] as TMarkDownListBlock;
+  AssertEquals('Nested list has 2 items',2,lInner.Blocks.Count);
+  AssertTrue('Nested list is loose',lInner.Loose);
+end;
+
+
+procedure TTestLists.TestNestedOrderedItemsBlankBetween;
+
+var
+  lOuter,lInner : TMarkDownListBlock;
+
+begin
+  SetupParser('1. a'#10'   1. b'#10#10'   2. c');
+  lOuter:=FDoc.Blocks[0] as TMarkDownListBlock;
+  AssertEquals('First outer item has text and one nested list',2,lOuter.Blocks[0].ChildCount);
+  lInner:=lOuter.Blocks[0].Children[1] as TMarkDownListBlock;
+  AssertEquals('Nested list has 2 items',2,lInner.Blocks.Count);
+end;
+
+
+procedure TTestLists.TestNestedItemBlankThenOuterText;
+
+var
+  lOuter : TMarkDownListBlock;
+
+begin
+  SetupParser('- a'#10'  - b'#10#10'  c');
+  lOuter:=FDoc.Blocks[0] as TMarkDownListBlock;
+  AssertEquals('Outer item has text, nested list and paragraph',3,lOuter.Blocks[0].ChildCount);
+  AssertEquals('Paragraph of outer item','c',lOuter.Blocks[0].Children[2].PlainText);
+  AssertTrue('Outer list is loose',lOuter.Loose);
+end;
+
+
+procedure TTestLists.TestQuotedNestedItemBlankThenText;
+
+var
+  lOuter,lInner : TMarkDownListBlock;
+
+begin
+  SetupParser('> - a'#10'>   - b'#10'>'#10'>     c');
+  lOuter:=(FDoc.Blocks[0] as TMarkDownQuoteBlock).Blocks[0] as TMarkDownListBlock;
+  lInner:=lOuter.Blocks[0].Children[1] as TMarkDownListBlock;
+  AssertEquals('Nested item has 2 paragraphs',2,lInner.Blocks[0].ChildCount);
+  AssertEquals('Second paragraph of nested item','c',lInner.Blocks[0].Children[1].PlainText);
+end;
+
+
+procedure TTestLists.TestOrderedThreeLevels;
+
+var
+  lList : TMarkDownListBlock;
+
+begin
+  SetupParser('1. a'#10'   1. b'#10'      1. c'#10'2. e');
+  lList:=FDoc.Blocks[0] as TMarkDownListBlock;
+  AssertEquals('Top list has 2 items',2,lList.Blocks.Count);
+  lList:=lList.Blocks[0].Children[1] as TMarkDownListBlock;
+  AssertEquals('Second level has 1 item',1,lList.Blocks.Count);
+  AssertEquals('Second level item has text and nested list',2,lList.Blocks[0].ChildCount);
+  lList:=lList.Blocks[0].Children[1] as TMarkDownListBlock;
+  AssertTrue('Third level is ordered',lList.Ordered);
+  AssertEquals('Third level item text','c',lList.Blocks[0].PlainText);
+end;
+
+
+procedure TTestLists.TestOrderedFourLevels;
+
+var
+  lList : TMarkDownListBlock;
+  I : Integer;
+
+begin
+  SetupParser('1. a'#10'   1. b'#10'      1. c'#10'         1. d'#10'2. e');
+  lList:=FDoc.Blocks[0] as TMarkDownListBlock;
+  for I:=1 to 3 do
+    begin
+    AssertEquals(Format('Item at level %d has text and nested list',[I]),2,lList.Blocks[0].ChildCount);
+    lList:=lList.Blocks[0].Children[1] as TMarkDownListBlock;
+    end;
+  AssertEquals('Fourth level item text','d',lList.Blocks[0].PlainText);
+end;
+
+
+procedure TTestLists.TestMixedThreeLevels;
+
+var
+  lList : TMarkDownListBlock;
+
+begin
+  SetupParser('1. a'#10'   - b'#10'     1. c'#10'2. d');
+  lList:=FDoc.Blocks[0] as TMarkDownListBlock;
+  AssertEquals('Top list has 2 items',2,lList.Blocks.Count);
+  lList:=lList.Blocks[0].Children[1] as TMarkDownListBlock;
+  AssertFalse('Second level is a bullet list',lList.Ordered);
+  lList:=lList.Blocks[0].Children[1] as TMarkDownListBlock;
+  AssertTrue('Third level is ordered',lList.Ordered);
+  AssertEquals('Third level item text','c',lList.Blocks[0].PlainText);
+end;
+
+
+procedure TTestLists.TestQuotedOrderedThreeLevels;
+
+var
+  lList : TMarkDownListBlock;
+
+begin
+  SetupParser('> 1. a'#10'>    1. b'#10'>       1. c');
+  lList:=(FDoc.Blocks[0] as TMarkDownQuoteBlock).Blocks[0] as TMarkDownListBlock;
+  lList:=lList.Blocks[0].Children[1] as TMarkDownListBlock;
+  AssertEquals('Second level item has text and nested list',2,lList.Blocks[0].ChildCount);
+  lList:=lList.Blocks[0].Children[1] as TMarkDownListBlock;
+  AssertEquals('Third level item text','c',lList.Blocks[0].PlainText);
+end;
+
+
+procedure TTestLists.TestNestedOrderedItemIndentedCode;
+
+var
+  lList : TMarkDownListBlock;
+
+begin
+  SetupParser('1. a'#10'   1. b'#10#10'          code');
+  lList:=(FDoc.Blocks[0] as TMarkDownListBlock).Blocks[0].Children[1] as TMarkDownListBlock;
+  AssertEquals('Nested item has text and code',2,lList.Blocks[0].ChildCount);
+  AssertTrue('Second block of nested item is code',lList.Blocks[0].Children[1] is TMarkDownCodeBlock);
 end;
 
 

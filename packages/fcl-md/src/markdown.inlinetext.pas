@@ -106,6 +106,7 @@ Type
     function  HandleEntityInner: TMarkdownString; virtual;
     procedure HandleTilde; virtual;
     procedure HandleTextEscape; virtual;
+    // Handle the text at the scanner position. A run of letters, digits and non-ASCII bytes is handled in one call.
     procedure HandleTextCore; virtual;
     procedure HandleAutoLink; virtual;
     // <!-- ... --> at the scanner position. Returns False when there is no closing -->.
@@ -122,6 +123,11 @@ Type
     procedure ProcessNested(aNode: TMarkdownTextNode; const aText: TMarkdownString; aPos: TPosition); virtual;
     procedure HandleCloseDelimiter(); virtual;
     procedure HandleGFMExtensions; virtual;
+    // True when a GFM autolink may start at aPos: a www. link after the start, whitespace, '*', '_', '~' or '(';
+    // a protocol link after anything but an ASCII letter.
+    function GFMAutolinkMayStart(aPos : Integer; aWWW : Boolean) : Boolean;
+    // Length of the run of letters, digits and non-ASCII bytes at the scanner position, up to a GFM autolink or email start.
+    function PlainRunLength : Integer;
     procedure HandleGFMLinkEmail(aLength: integer); virtual;
     procedure HandleGFMLinkURL(aStartChars : integer; const aProtocol : TMarkdownString = ''); virtual;
     // True when an active [ or ![ delimiter is open, so the text may be link text
@@ -395,7 +401,7 @@ begin
   Scanner.NextChars(lLen);
   lWhitespace:=false;
   lFirstWhitespace:=true;
-  while Scanner.PeekRun(True)<>aTerminal do
+  while not Scanner.PeekRunEquals(True,aTerminal) do
     begin
     C:=Scanner.Peek;
     if isWhitespaceChar(C) then
@@ -1099,6 +1105,9 @@ end;
 
 procedure TInlineTextProcessor.HandleTextCore;
 
+var
+  lCount : Integer;
+
 begin
   // code blocks leave whitespace intact
   if WhiteSpaceMode=wsLeave then
@@ -1136,28 +1145,98 @@ begin
              and not (Directives and HandleDirective) then
             Nodes.addText(Scanner.location,Scanner.NextChar);
   else
-    if GFMExtensions then
+    begin
+    lCount:=PlainRunLength;
+    if lCount>1 then
+      Nodes.addText(Scanner.location,Scanner.NextChars(lCount))
+    else if GFMExtensions then
       HandleGFMExtensions
     else
       Nodes.addText(Scanner.location,Scanner.NextChar);
+    end;
   end;
   //  DumpNodes;
+end;
+
+
+function TInlineTextProcessor.PlainRunLength : Integer;
+
+const
+  cBatch = ['A'..'Z','a'..'z','0'..'9',#128..#255];
+  cEMailChars = ['a'..'z','A'..'Z','0'..'9','+','-','_','@','.'];
+
+var
+  lText : TMarkdownString;
+  lStart,lPos,lLen,lScan : Integer;
+  c : TMarkdownChar;
+
+  function At(const aPrefix : TMarkdownString) : Boolean;
+  begin
+    Result:=(lPos+Length(aPrefix)-1<=lLen) and (CompareByte(lText[lPos],aPrefix[1],Length(aPrefix))=0);
+  end;
+
+begin
+  lText:=Scanner.Text;
+  lLen:=Length(lText);
+  lStart:=Scanner.CursorPos;
+  lPos:=lStart;
+  // lScan: end of the email-character run already known to contain no @
+  lScan:=lPos;
+  while lPos<=lLen do
+    begin
+    c:=lText[lPos];
+    if not (c in cBatch) then
+      Break;
+    if GFMExtensions then
+      begin
+      if (lPos>=lScan) and (c in cEmailChars) then
+        begin
+        lScan:=lPos;
+        while (lScan<=lLen) and (lText[lScan] in cEmailChars) and (lText[lScan]<>'@') do
+          Inc(lScan);
+        if (lScan<=lLen) and (lText[lScan]='@') then
+          Break;
+        end;
+      if ((c='w') and At('www.') and GFMAutolinkMayStart(lPos,True))
+         or ((c in ['h','f']) and (At('http://') or At('https://') or At('ftp://')) and GFMAutolinkMayStart(lPos,False)) then
+        Break;
+      end;
+    Inc(lPos);
+    end;
+  Result:=lPos-lStart;
+end;
+
+
+function TInlineTextProcessor.GFMAutolinkMayStart(aPos : Integer; aWWW : Boolean) : Boolean;
+
+var
+  c : TMarkdownChar;
+
+begin
+  if aPos<=1 then
+    Exit(True);
+  c:=Scanner.Text[aPos-1];
+  if aWWW then
+    Result:=c in [' ',#9,#10,#13,'*','_','~','(']
+  else
+    Result:=not (c in ['A'..'Z','a'..'z']);
 end;
 
 
 procedure TInlineTextProcessor.HandleGFMExtensions;
 
 var
-  lLen : integer;
+  lLen,lPos : integer;
 
 begin
-  if Scanner.has('www.') then
+  lPos:=Scanner.CursorPos;
+  if Scanner.has('www.') and GFMAutolinkMayStart(lPos,True) then
     HandleGFMLinkURL(4,'http://')
-  else if Scanner.has('http://') then
+  else if Scanner.has('http://') and GFMAutolinkMayStart(lPos,False) then
     HandleGFMLinkURL(7)
-  else if Scanner.has('https://') then
+  else if Scanner.has('https://') and GFMAutolinkMayStart(lPos,False) then
     HandleGFMLinkURL(8)
-  else if Scanner.has('ftp://') then
+  else if Scanner.has('ftp://') and GFMAutolinkMayStart(lPos,False) then
     HandleGFMLinkURL(6)
   else if PeekEmailAddress(lLen) then
     HandleGFMLinkEmail(lLen)
@@ -1178,6 +1257,11 @@ var
 
 begin
   Result:=False;
+  lLen:=Scanner.CursorPos;
+  while (lLen<=Length(Scanner.Text)) and (Scanner.Text[lLen] in cEmailChars) and (Scanner.Text[lLen]<>'@') do
+    Inc(lLen);
+  if (lLen>Length(Scanner.Text)) or (Scanner.Text[lLen]<>'@') then
+    Exit;
   S:=Scanner.PeekWhile(cEmailChars);
   lLen:=Length(S);
   if lLen=0 then exit;
@@ -1253,7 +1337,7 @@ var
 
 begin
   lEmail:=Scanner.NextChars(aLength);
-  lNode:=Nodes.addTextNode(Scanner.location,nkUri,lEmail);
+  lNode:=Nodes.addTextNode(Scanner.location,nkEmail,lEmail);
   lNode.attrs.Add('href','mailto:'+urlEscape(lEmail));
 end;
 
@@ -1307,13 +1391,13 @@ begin
     end;
     if lRemove=0 then
       begin
-      lNode:=Nodes.addTextNode(Scanner.location,nkEmail,lLink);
+      lNode:=Nodes.addTextNode(Scanner.location,nkURI,lLink);
       lNode.attrs.Add('href',aProtocol+urlEscape(lLink));
       end
     else
       begin
       lUrl:=Copy(lLink,1,Length(lLink)-lRemove);
-      lNode:=Nodes.addTextNode(Scanner.location,nkURI,aProtocol+lUrl);
+      lNode:=Nodes.addTextNode(Scanner.location,nkURI,lUrl);
       lNode.attrs.Add('href',aProtocol+urlEscape(lUrl));
       lText:=Copy(lLink,Length(lLink)-lRemove+1,lRemove);
       Nodes.addTextNode(Scanner.location,nkText,lText);

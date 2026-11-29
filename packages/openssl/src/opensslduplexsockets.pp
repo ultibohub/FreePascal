@@ -171,7 +171,7 @@ begin
         FOutStart:=0;
         FOutEnd:=lLen;
         end;
-      lLen:=fpSend(Socket.Handle,@FOutBuf[FOutStart],FOutEnd-FOutStart,Socket.WriteFlags);
+      lLen:=fpSend(Socket.Handle,@FOutBuf[FOutStart],FOutEnd-FOutStart,SendFlags);
       if lLen>0 then
         Inc(FOutStart,lLen)
       else
@@ -223,7 +223,7 @@ begin
     if Result then
       begin
       r:=SSL.Shutdown;
-      FlushOutput(True,0,lBlocked);
+      FlushOutput(True,DeadlineFromTimeout,lBlocked);
       if (not BiDirectional) or (r<>0) then
         Result:=CheckSSL(r)
       else
