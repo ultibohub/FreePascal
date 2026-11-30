@@ -17,7 +17,7 @@ begin
 {$ifdef ALLPACKAGES}
     P.Directory:=ADirectory;
 {$endif ALLPACKAGES}
-    P.Version:='3.2.3';
+    P.Version:='3.2.4';
     P.OSes := AllUnixOSes+AllWindowsOSes+[os2,emx,netware,netwlibc,ultibo]-[qnx];
     if Defaults.CPU=jvm then
       P.OSes := P.OSes - [java,android];

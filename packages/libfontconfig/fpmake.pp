@@ -17,10 +17,10 @@ begin
 {$ifdef ALLPACKAGES}
     P.Directory:=ADirectory;
 {$endif ALLPACKAGES}
-    P.Version:='3.2.3';
+    P.Version:='3.2.4';
     P.SourcePath.Add('src');
     P.IncludePath.Add('src');
-    P.OSes := [linux] + AllBSDOses; // Darwin was tested!
+    P.OSes := [linux, solaris] + AllBSDOses; // Darwin was tested!
     T:=P.Targets.AddUnit('libfontconfig.pp');
     P.ExamplePath.Add('examples');
     P.Targets.AddExampleProgram('testfc.pp');

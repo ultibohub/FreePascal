@@ -18,7 +18,7 @@ begin
 {$ifdef ALLPACKAGES}
     P.Directory:=ADirectory;
 {$endif ALLPACKAGES}
-    P.Version:='3.2.3';
+    P.Version:='3.2.4';
     P.OSes:=P.OSes-[embedded,win16,macosclassic,palmos];
     if Defaults.CPU=jvm then
       P.OSes := P.OSes - [java,android];
@@ -38,7 +38,11 @@ begin
 
     P.ExamplePath.Add('examples');
     P.Targets.AddExampleProgram('testreg1.pp');
-    P.Sources.AddExampleFiles('examples/*',P.Directory,false,'.');
+    P.Targets.AddExampleProgram('demowd.pp');
+    P.Targets.AddExampleProgram('splitwords.pp');
+    P.Targets.AddExampleProgram('testure.pp');
+    P.Sources.AddExampleFiles('examples/Makefile*',P.Directory,false,'.');
+    P.Sources.AddExampleFiles('examples/splitwords.lpi',P.Directory,false,'.');
 
 {$ifndef ALLPACKAGES}
     Run;

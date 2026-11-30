@@ -405,12 +405,8 @@ end;
 
 
 Function FileGetAttr (Const FileName : UnicodeString) : Longint;
-var
-  fn: PWideChar;
 begin
-  fn:=StringToPWideChar(FileName);
-  Result:=GetFileAttributes(fn);
-  FreeMem(fn);
+  Result:=GetFileAttributes(PWideChar(FileName));
 end;
 
 
@@ -483,7 +479,7 @@ begin
    end;
 end;
 
-function GetLocalTimeOffset(const DateTime: TDateTime; const InputIsUTC: Boolean; out Offset: Integer): Boolean;
+function GetLocalTimeOffset(const DateTime: TDateTime; const InputIsUTC: Boolean; out Offset: Integer; out isDst : boolean): Boolean;
 
 begin
   Result := False; // not supported

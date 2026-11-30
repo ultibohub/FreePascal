@@ -12,6 +12,7 @@ begin
     begin
 {$endif ALLPACKAGES}
     P:=AddPackage('fcl-hash');
+    P.ShortName:='fclh';
 
 {$ifdef ALLPACKAGES}
     P.Directory:=ADirectory;
@@ -32,7 +33,7 @@ begin
     P.Dependencies.Add('fcl-base');
     P.Dependencies.Add('hash');
 
-    P.Version:='3.3.1';
+    P.Version:='3.2.4';
     T:=P.Targets.AddUnit('src/fpecc.pp');
     T:=P.Targets.AddUnit('src/fphashutils.pp');
     T.Dependencies.AddUnit('fpecc');
@@ -49,6 +50,8 @@ begin
     T.Dependencies.AddUnit('fphashutils');
     T.Dependencies.AddUnit('fpecc');
     T.Dependencies.AddUnit('fpsha256');
+    T:=P.Targets.AddUnit('src/fptlsbigint.pas');
+    T:=P.Targets.AddUnit('src/fprsa.pas');
     T:=P.Targets.AddUnit('src/onetimepass.pp');
     
     T:=P.Targets.AddExampleunit('examples/demosha256.pp');

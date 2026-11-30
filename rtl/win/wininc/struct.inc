@@ -1117,15 +1117,14 @@ Const
 //
 
 //typedef struct DECLSPEC_ALIGN(16) _M128A {
-{$note todo, fix alignment }
   type
      M128A = record
           Low: ULONGLONG;
           High: LONGLONG;
-       end;
+       end {$ifndef VER3_2} align 16 {$endif}; // Also implicitly aligns CONTEXT to 16 bytes as required.
      _M128A = M128A;
      TM128A = M128A;
-     PM128A = TM128A;
+     PM128A = ^TM128A;
 
 //
 // Format of data for 32-bit fxsave/fxrstor instructions.
@@ -1192,7 +1191,6 @@ Const
 //
 
 //typedef struct DECLSPEC_ALIGN(16) _CONTEXT {
-{$note todo, fix alignment }
   type
      CONTEXT = record
 
@@ -2629,10 +2627,19 @@ Const
      TLOGBRUSH = LOGBRUSH;
      PLOGBRUSH = ^LOGBRUSH;
 
+     LOGBRUSH32 = record
+       lbStyle: UINT;
+       lbColor: COLORREF;
+       lbHatch: ULONG;
+     end;
+     tagLOGBRUSH32 = LOGBRUSH32;
+     TLOGBRUSH32 = LOGBRUSH32;
+     PLOGBRUSH32 = ^LOGBRUSH32;
+
      EMRCREATEBRUSHINDIRECT = record
           emr : EMR;
           ihBrush : DWORD;
-          lb : LOGBRUSH;
+          lb : LOGBRUSH32;
        end;
      tagEMRCREATEBRUSHINDIRECT = EMRCREATEBRUSHINDIRECT;
      TEMRCREATEBRUSHINDIRECT = EMRCREATEBRUSHINDIRECT;
@@ -2893,6 +2900,19 @@ Const
      TEXTLOGPEN = EXTLOGPEN;
      PEXTLOGPEN = ^EXTLOGPEN;
 
+     EXTLOGPEN32 = record
+       elpPenStyle: DWORD;
+       elpWidth: DWORD;
+       elpBrushStyle: UINT;
+       elpColor: COLORREF;
+       elpHatch: ULONG;
+       elpNumEntries: DWORD;
+       elpStyleEntry: array [0..0] of DWORD;
+     end;
+     tagEXTLOGPEN32 = EXTLOGPEN32;
+     TEXTLOGPEN32 = EXTLOGPEN32;
+     PEXTLOGPEN32 = ^EXTLOGPEN32;
+
      EMREXTCREATEPEN = record
           emr : EMR;
           ihPen : DWORD;
@@ -2900,7 +2920,7 @@ Const
           cbBmi : DWORD;
           offBits : DWORD;
           cbBits : DWORD;
-          elp : EXTLOGPEN;
+          elp : EXTLOGPEN32;
        end;
      tagEMREXTCREATEPEN = EMREXTCREATEPEN;
      TEMREXTCREATEPEN = EMREXTCREATEPEN;
@@ -9526,6 +9546,99 @@ type
         Reserved : BYTE;
       end;
    TPROCESSOR_NUMBER = _PROCESSOR_NUMBER;
+
+// tlhelp32.h
+    HEAPENTRY32 = record
+        dwSize: SIZE_T;
+        hHandle: HANDLE;
+        dwAddress: ULONG_PTR;
+        dwBlockSize: SIZE_T;
+        dwFlags: DWORD;
+        dwLockCount: DWORD;
+        dwResvd: DWORD;
+        th32ProcessID: DWORD;
+        th32HeapID: ULONG_PTR;
+    end;
+
+    HEAPLIST32 = record
+        dwSize: SIZE_T;
+        th32ProcessID: DWORD;
+        th32HeapID: ULONG_PTR;
+        dwFlags: DWORD;
+    end;
+
+    MODULEENTRY32 = record
+        dwSize: DWORD;
+        th32ModuleID: DWORD;
+        th32ProcessID: DWORD;
+        GlblcntUsage: DWORD;
+        ProccntUsage: DWORD;
+        modBaseAddr: pointer;
+        modBaseSize: DWORD;
+        hModule: HMODULE;
+        szModule: array[0 .. MAX_MODULE_NAME32 { not - 1 }] of ansichar;
+        szExePath: array[0 .. MAX_PATH - 1] of ansichar;
+    end;
+
+    MODULEENTRY32W = record
+        dwSize: DWORD;
+        th32ModuleID: DWORD;
+        th32ProcessID: DWORD;
+        GlblcntUsage: DWORD;
+        ProccntUsage: DWORD;
+        modBaseAddr: pointer;
+        modBaseSize: DWORD;
+        hModule: HMODULE;
+        szModule: array[0 .. MAX_MODULE_NAME32 { not - 1 }] of unicodechar;
+        szExePath: array[0 .. MAX_PATH - 1] of unicodechar;
+    end;
+
+    PROCESSENTRY32  = record
+        dwSize: DWORD;
+        cntUsage: DWORD;
+        th32ProcessID: DWORD;
+        th32DefaultHeapID: ULONG_PTR;
+        th32ModuleID: DWORD;
+        cntThreads: DWORD;
+        th32ParentProcessID: DWORD;
+        pcPriClassBase: LONG;
+        dwFlags: DWORD;
+        szExeFile: array[0 .. MAX_PATH - 1] of ansichar;
+    end;
+
+    PROCESSENTRY32W  = record
+        dwSize: DWORD;
+        cntUsage: DWORD;
+        th32ProcessID: DWORD;
+        th32DefaultHeapID: ULONG_PTR;
+        th32ModuleID: DWORD;
+        cntThreads: DWORD;
+        th32ParentProcessID: DWORD;
+        pcPriClassBase: LONG;
+        dwFlags: DWORD;
+        szExeFile: array[0 .. MAX_PATH - 1] of unicodechar;
+    end;
+
+    THREADENTRY32 = record
+        dwSize: DWORD;
+        cntUsage: DWORD;
+        th32ThreadID: DWORD;
+        th32OwnerProcessID: DWORD;
+        tpBasePri: LONG;
+        tpDeltaPri: LONG;
+        dwFlags: DWORD;
+    end;
+   CREATEFILE2_EXTENDED_PARAMETERS = record
+        dwSize : DWORD;
+        dwFileAttributes : DWORD;
+        dwFileFlags : DWORD;
+        dwSecurityQosFlags : DWORD;
+        lpSecurityAttributes : LPSECURITY_ATTRIBUTES;
+        hTemplateFile : THandle;
+    end;
+   TCREATEFILE2_EXTENDED_PARAMETERS  = CREATEFILE2_EXTENDED_PARAMETERS;
+   PCREATEFILE2_EXTENDED_PARAMETERS  = ^CREATEFILE2_EXTENDED_PARAMETERS;
+   LPCREATEFILE2_EXTENDED_PARAMETERS = PCREATEFILE2_EXTENDED_PARAMETERS;
 
 {$pop}
 {$endif read_interface}

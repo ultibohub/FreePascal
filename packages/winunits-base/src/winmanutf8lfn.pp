@@ -1,8 +1,8 @@
 {
     This file is part of the Free Pascal run time library.
-    Copyright (c) 1999-2000 by the Free Pascal development team
+    Copyright (c) 2009 by the Free Pascal development team
 
-    Interface and OS-dependent part of variant support
+    Windows (10) manifest that enables 8192 char LFN and UTF-8
 
     See the file COPYING.FPC, included in this distribution,
     for details about the copyright.
@@ -13,26 +13,12 @@
 
  **********************************************************************}
 
-{$MODE ObjFPC}
 
-Unit varutils;
+unit  winmanutf8lfn;
 
-Interface
+interface
+{$R 'w32default.res'}
 
-Uses sysutils;
-
-// Read definitions.
-
-{$i varutilh.inc}
-
-Implementation
-
-// Code common to all platforms.
-
-{$i cvarutil.inc}
-
-// Code common to non-win32 platforms.
-
-{$i varutils.inc}
+implementation
 
 end.

@@ -211,7 +211,8 @@ type
     function   Do_Word_Wrap (Select_Mode : Byte; Center_Cursor : Boolean) : Boolean;
     procedure  DrawLines (Y, Count : Sw_Integer; LinePtr : Sw_Word);
     procedure  Find;
-    function   GetMousePtr (Mouse : Objects.TPoint) : Sw_Word;
+    function   GetLineDisplayLen: Sw_word;
+    function   GetMousePtr (Mouse : TPoint) : Sw_Word;
     function   HasSelection : Boolean;
     procedure  HideSelect;
     procedure  Insert_Line (Select_Mode : Byte);
@@ -1864,7 +1865,7 @@ end; { TEditor.Draw }
 procedure TEditor.DrawLines (Y, Count : Sw_Integer; LinePtr : Sw_Word);
 VAR
   Color : Word;
-  B     : array[0..MaxLineLength - 1] of Sw_Word;
+  B     : array[0..MaxLineLength - 1] of Word;  { This is array of video buffer cells. Has to be Word}
 begin
   Color := GetColor ($0201);
   while Count > 0 do
@@ -1971,7 +1972,16 @@ begin
 end; {TEditor.FormatLine}
 
 
-function TEditor.GetMousePtr (Mouse : Objects.TPoint) : Sw_Word;
+function TEditor.GetLineDisplayLen: Sw_word;
+var S, E : Sw_word;
+begin
+  S:=LineStart(CurPtr);
+  E:=LineEnd(CurPtr);
+  GetLineDisplayLen:=Min(E-S,MaxLineLength-1);
+end; {TEditor.GetLineDisplayLen}
+
+
+function TEditor.GetMousePtr (Mouse : TPoint) : Sw_Word;
 begin
   MakeLocal (Mouse, Mouse);
   Mouse.X := Max (0, Min (Mouse.X, Size.X - 1));
@@ -2281,6 +2291,8 @@ begin
   if not IsClipboard then
     Modified := True;
   SetBufSize (BufLen + DelCount);
+  if Not Word_Wrap then
+    Limit.X:=Max(Limit.X,GetLineDisplayLen+1);
   if (SelLines = 0) and (Lines = 0) then
     Update (ufLine)
   else
@@ -2439,7 +2451,7 @@ begin
   if P>CurPtr then
    begin
      start:=pchar(Buffer)+GapLen;
-     pc:=start;
+     pc:=start+P;
      i:=P-CurPtr;
      dec(pc);
      while (i>0) do
@@ -2992,9 +3004,7 @@ end; { TEditor.SetBufLen }
 
 function TEditor.SetBufSize (NewSize : Sw_Word) : Boolean;
 begin
-  ReAllocMem(Buffer, NewSize);
-  BufSize := NewSize;
-  SetBufSize := True;
+  if BufSize>=NewSize then SetBufSize:=true else SetBufSize:=false;
 end; { TEditor.SetBufSize }
 
 
@@ -3520,12 +3530,16 @@ VAR
   Length : Sw_Word;
   FSize : Longint;
   FRead : Sw_Integer;
+  oFileMode : byte;
   F : File;
 begin
   LoadFile := False;
   Length := 0;
+  oFileMode:=FileMode;   {save file open mode}
+  FileMode:=0;           {Reset will open file in read only mode }
   Assign(F, FileName);
-  Reset(F, 1);
+  {$push}{$i-}Reset(F, 1);{$pop}
+  FileMode:=oFileMode;   {restore file open mode}
   if IOResult <> 0 then
     EditorDialog(edReadError, @FileName)
   else
@@ -3593,7 +3607,7 @@ begin
     InOutRes := 0;
   end;
   Assign (F, FileName);
-  Rewrite (F, 1);
+  {$push}{$i-}Rewrite (F, 1);{$pop}
   if IOResult <> 0 then
     EditorDialog (edCreateError, @FileName)
   else

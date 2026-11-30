@@ -17,7 +17,7 @@ begin
 {$ifdef ALLPACKAGES}
     P.Directory:=ADirectory;
 {$endif ALLPACKAGES}
-    P.Version:='3.2.3';
+    P.Version:='3.2.4';
     P.Dependencies.Add('univint',[Darwin,iPhoneSim,ios]);
     p.Dependencies.Add('rtl-objpas');
 
@@ -47,6 +47,8 @@ begin
     T:=P.Targets.AddUnit('fpobserver.pp');
       T.ResourceStrings:=true;
     T:=P.Targets.AddUnit('blowfish.pp');
+      T.ResourceStrings:=true;
+    T:=P.Targets.AddUnit('blowfish2.pp');
       T.ResourceStrings:=true;
     T:=P.Targets.AddUnit('bufstream.pp');
       T.ResourceStrings:=true;

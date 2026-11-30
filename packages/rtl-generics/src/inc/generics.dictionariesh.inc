@@ -116,7 +116,7 @@ type
     FIndex: SizeInt;
   protected
     function DoGetCurrent: T; override;
-    function GetCurrent: T; virtual; abstract;
+    function GetCurrent: T; virtual;
   public
     constructor Create(ADictionary: TCustomDictionary<CUSTOM_DICTIONARY_CONSTRAINTS>);
   end;
@@ -261,6 +261,8 @@ type
     function ExtractPair(const AKey: TKey): TPair<TKey, TValue>;
     procedure Clear; override;
     procedure TrimExcess;
+    function GetMutableValue(const AKey: TKey): PValue; inline;
+    function TryGetMutableValue(const AKey: TKey; out APValue: PValue): Boolean;
     function TryGetValue(const AKey: TKey; out AValue: TValue): Boolean;
     function TryAdd(const AKey: TKey; const AValue: TValue): Boolean;
     procedure AddOrSetValue(const AKey: TKey; const AValue: TValue);

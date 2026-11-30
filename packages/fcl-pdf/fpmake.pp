@@ -34,8 +34,8 @@ begin
     P.Dependencies.Add('fcl-xml');
     P.Dependencies.Add('paszlib');
     P.Dependencies.add('winunits-base',AllWindowsOSes-[wince]);
-    P.Version:='3.2.3';
-    P.Dependencies.add('libfontconfig',[linux] + AllBSDOses);
+    P.Version:='3.2.4';
+    P.Dependencies.add('libfontconfig',[linux, solaris] + AllBSDOses);
     T:=P.Targets.AddUnit('src/fpttfencodings.pp');
     T:=P.Targets.AddUnit('src/fpparsettf.pp');
       T.ResourceStrings:=true;

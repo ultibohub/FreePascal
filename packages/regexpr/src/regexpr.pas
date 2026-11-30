@@ -1,4 +1,4 @@
-unit RegExpr;
+unit regexpr;
 
 {
   TRegExpr class library
@@ -44,317 +44,469 @@ unit RegExpr;
   The same modified LGPL with static linking exception as the Free Pascal RTL
 }
 
+{
+program is essentially a linear encoding
+of a nondeterministic finite-state machine (aka syntax charts or
+"railroad normal form" in parsing technology). Each node is an opcode
+plus a "next" pointer, possibly plus an operand. "Next" pointers of
+all nodes except BRANCH implement concatenation; a "next" pointer with
+a BRANCH on both ends of it connects two alternatives. (Here we
+have one of the subtle syntax dependencies: an individual BRANCH (as
+opposed to a collection of them) is never concatenated with anything
+because of operator precedence.) The operand of some types of node is
+a literal string; for others, it is a node leading into a sub-FSM. In
+particular, the operand of a BRANCH node is the first node of the branch.
+(NB this is *not* a tree structure: the tail of the branch connects
+to the thing following the set of BRANCHes.)
+}
+
 interface
 
 { off $DEFINE DebugSynRegExpr }
-
-{$MODE DELPHI} // Delphi-compatible mode in FreePascal
-// Disabling for now, seems to cause bug in Lazarus (bug ID 36603)
-{$INLINE ON}
+// ======== Determine compiler
 
 // ======== Define base compiler options
 {$BOOLEVAL OFF}
 {$EXTENDEDSYNTAX ON}
 {$LONGSTRINGS ON}
-{$OPTIMIZATION ON}
-
+{$MODE DELPHI} // Delphi-compatible mode in FreePascal
+{$INLINE Off}
+{$DEFINE COMPAT}
 // ======== Define options for TRegExpr engine
+{ off $DEFINE UnicodeRE} // Use WideChar for characters and UnicodeString/WideString for strings
+{ off $DEFINE UnicodeEx} // Support Unicode >0xFFFF, e.g. emoji, e.g. "." must find 2 WideChars of 1 emoji
+{$DEFINE UseWordChars} // Use WordChars property, otherwise fixed list 'a'..'z','A'..'Z','0'..'9','_'
+{$DEFINE UseSpaceChars} // Use SpaceChars property, otherwise fixed list
+{$DEFINE UseLineSep} // Use LineSeparators property, otherwise fixed line-break chars
+{ off $DEFINE FastUnicodeData} // Use arrays for UpperCase/LowerCase/IsWordChar, they take 320K more memory
+{ off $DEFINE RegExpWithStackOverflowCheck} // Check the recursion depth and abort matching before stack overflows (available only for some OS/CPU)
 {$DEFINE UseFirstCharSet} // Enable optimization, which finds possible first chars of input string
 {$DEFINE RegExpPCodeDump} // Enable method Dump() to show opcode as string
+{$IFNDEF FPC} // Not supported in FreePascal
+  {$DEFINE reRealExceptionAddr} // Exceptions will point to appropriate source line, not to Error procedure
+{$ENDIF}
 {$DEFINE ComplexBraces} // Support braces in complex cases
-{$IFNDEF UniCode}
-  {$UNDEF UnicodeWordDetection}
-{$ELSE}
-  {$DEFINE UnicodeWordDetection}
+{$IFNDEF UnicodeRE}
+  {$UNDEF UnicodeEx}
+  {$UNDEF FastUnicodeData}
+{$ENDIF}
+{.$DEFINE Compat} // Enable compatability methods/properties for forked version in Free Pascal 3.0
+// ======== Define Pascal-language options
+// Asserts used to catch 'strange bugs' in TRegExpr implementation (when something goes
+// completely wrong). You can swith asserts on/off with help of {$C+}/{$C-} compiler options.
+{$IFDEF D3} { $DEFINE WITH_REGEX_ASSERT} {$ENDIF}
+{$IFDEF FPC}{$IFOPT C+} {$DEFINE WITH_REGEX_ASSERT} {$ENDIF}{$ENDIF} // Only if compile with -Sa
+// Define 'use subroutine parameters default values' option (do not edit this definition).
+{$IFDEF D4} {$DEFINE DefParam} {$ENDIF}
+{$IFDEF FPC} {$DEFINE DefParam} {$ENDIF}
+// Define 'OverMeth' options, to use method overloading (do not edit this definitions).
+{$IFDEF D5} {$DEFINE OverMeth} {$ENDIF}
+{$IFDEF FPC} {$DEFINE OverMeth} {$ENDIF}
+// Define 'InlineFuncs' options, to use inline keyword (do not edit this definitions).
+{$IFDEF D8} {$DEFINE InlineFuncs} {$ENDIF}
+{$IFDEF FPC} {$DEFINE InlineFuncs} {$ENDIF}
+{$IFDEF RegExpWithStackOverflowCheck} // Define the stack checking algorithm for the current platform/CPU
+  {$IF defined(Linux) or defined(Windows)}{$IF defined(CPU386) or defined(CPUX86_64)}
+    {$DEFINE RegExpWithStackOverflowCheck_DecStack_Frame} // Stack-pointer decrements // use getframe over Sptr()
+  {$ENDIF}{$ENDIF}
 {$ENDIF}
 
 uses
-  Math, // Min
-  Classes, // TStrings in Split method
-  SysUtils; // Exception
+  SysUtils, // Exception
+  {$IFDEF D2009}
+    {$IFDEF D_XE2}
+    System.Character,
+    {$ELSE}
+    Character,
+    {$ENDIF}
+  {$ENDIF}
+  Classes; // TStrings in Split method
 
 type
-  {$IFDEF UniCode}
+  {$IFNDEF FPC}
+  // Delphi doesn't have PtrInt but has NativeInt
+  // but unfortunately NativeInt is declared wrongly in several versions
+    {$IF SizeOf(Pointer)=4}
+    PtrInt = Integer;
+    PtrUInt = Cardinal;
+    {$ELSE}
+    PtrInt = Int64;
+    PtrUInt = UInt64;
+    {$IFEND}
+  {$ENDIF}
+
+  {$IFDEF UnicodeRE}
   PRegExprChar = PWideChar;
+  {$IFDEF FPC}
   RegExprString = UnicodeString;
+  {$ELSE}
+    {$IFDEF D2009}
+    RegExprString = UnicodeString;
+    {$ELSE}
+    RegExprString = WideString;
+    {$ENDIF}
+  {$ENDIF}
   REChar = WideChar;
   {$ELSE}
-  PRegExprChar = PChar;
-  RegExprString = AnsiString; // ###0.952 was string
-  REChar = Char;
+  PRegExprChar = PAnsiChar;
+  RegExprString = AnsiString;
+  REChar = AnsiChar;
   {$ENDIF}
-  TREOp = REChar; // internal p-code type //###0.933
+  TREOp = REChar; // internal opcode type
   PREOp = ^TREOp;
 
 type
-  TRegExprInvertCaseFunction = function(const Ch: REChar): REChar of object;
-  TRegExprCharset = set of byte;
+  TRegExprCharset = set of Byte;
 
 const
   // Escape char ('\' in common r.e.) used for escaping metachars (\w, \d etc)
   EscChar = '\';
 
-  RegExprModifierI: boolean = False; // default value for ModifierI
-  RegExprModifierR: boolean = True; // default value for ModifierR
-  RegExprModifierS: boolean = True; // default value for ModifierS
-  RegExprModifierG: boolean = True; // default value for ModifierG
-  RegExprModifierM: boolean = False; // default value for ModifierM
-  RegExprModifierX: boolean = False; // default value for ModifierX
+  // Substitute method: prefix of group reference: $1 .. $9 and $<name>
+  SubstituteGroupChar = '$';
 
+  RegExprModifierI: Boolean = False; // default value for ModifierI
+  RegExprModifierR: Boolean = True; // default value for ModifierR
+  RegExprModifierS: Boolean = True; // default value for ModifierS
+  RegExprModifierG: Boolean = True; // default value for ModifierG
+  RegExprModifierM: Boolean = False; // default value for ModifierM
+  RegExprModifierX: Boolean = False; // default value for ModifierX
+
+  {$IFDEF UseSpaceChars}
   // default value for SpaceChars
   RegExprSpaceChars: RegExprString = ' '#$9#$A#$D#$C;
+  {$ENDIF}
 
+  {$IFDEF UseWordChars}
   // default value for WordChars
   RegExprWordChars: RegExprString = '0123456789'
     + 'abcdefghijklmnopqrstuvwxyz'
     + 'ABCDEFGHIJKLMNOPQRSTUVWXYZ_';
+  {$ENDIF}
 
+  {$IFDEF UseLineSep}
   // default value for LineSeparators
   RegExprLineSeparators: RegExprString = #$d#$a#$b#$c
-    {$IFDEF UniCode}
+    {$IFDEF UnicodeRE}
     + #$2028#$2029#$85
     {$ENDIF};
-
-  // default value for LinePairedSeparator
-  RegExprLinePairedSeparator: RegExprString = #$d#$a;
-  { if You need Unix-styled line separators (only \n), then use:
-    RegExprLineSeparators = #$a;
-    RegExprLinePairedSeparator = '';
-  }
+  {$ENDIF}
 
   // Tab and Unicode category "Space Separator":
   // https://www.compart.com/en/unicode/category/Zs
   RegExprHorzSeparators: RegExprString = #9#$20#$A0
-    {$IFDEF UniCode}
+    {$IFDEF UnicodeRE}
     + #$1680#$2000#$2001#$2002#$2003#$2004#$2005#$2006#$2007#$2008#$2009#$200A#$202F#$205F#$3000
     {$ENDIF};
 
+  RegExprUsePairedBreak: Boolean = True;
+  RegExprReplaceLineBreak: RegExprString = sLineBreak;
+
 const
-  NSUBEXP = 90; // max number of subexpression //###0.929
-  // Cannot be more than NSUBEXPMAX
-  // Be carefull - don't use values which overflow CLOSE opcode
-  // (in this case you'll get compiler error).
-  // Big NSUBEXP will cause more slow work and more stack required
-  NSUBEXPMAX = 255; // Max possible value for NSUBEXP. //###0.945
+  // Increment/keep-capacity for the size of arrays holding 'Group' related data
+  // e.g., GrpBounds, GrpIndexes, GrpOpCodes and GrpNames
+  RegexGroupCountIncrement = 50;
+
+  // Max possible amount of groups.
   // Don't change it! It's defined by internal TRegExpr design.
+  RegexMaxMaxGroups = MaxInt div 16;
 
-{$IFDEF ComplexBraces}
-const
-  LoopStackMax = 10; // max depth of loops stack //###0.925
-
-type
-  TRegExprLoopStack = array [1 .. LoopStackMax] of integer;
-{$ENDIF}
+  // Max depth of recursion for (?R) and (?1)..(?9)
+  RegexMaxRecursion = 20;
 
 type
   TRegExprModifiers = record
-    I: boolean;
+    I: Boolean;
        // Case-insensitive.
-    R: boolean;
+    R: Boolean;
        // Extended syntax for Russian ranges in [].
        // If True, then а-я additionally includes letter 'ё',
        // А-Я additionally includes 'Ё', and а-Я includes all Russian letters.
        // Turn it off if it interferes with your national alphabet.
-    S: boolean;
+    S: Boolean;
        // Dot '.' matches any char, otherwise only [^\n].
-    G: boolean;
+    G: Boolean;
        // Greedy. Switching it off switches all operators to non-greedy style,
        // so if G=False, then '*' works like '*?', '+' works like '+?' and so on.
-    M: boolean;
+    M: Boolean;
        // Treat string as multiple lines. It changes `^' and `$' from
        // matching at only the very start/end of the string to the start/end
        // of any line anywhere within the string.
-    X: boolean;
+    X: Boolean;
        // Allow comments in regex using # char.
   end;
 
-function IsModifiersEqual(const A, B: TRegExprModifiers): boolean;
+function IsModifiersEqual(const A, B: TRegExprModifiers): Boolean;
 
 type
   TRegExpr = class;
   TRegExprReplaceFunction = function(ARegExpr: TRegExpr): RegExprString of object;
-  TRegExprCharChecker = function(ch: REChar): boolean of object;
+  TRegExprCharChecker = function(ch: REChar): Boolean of object;
   TRegExprCharCheckerArray = array[0 .. 30] of TRegExprCharChecker;
   TRegExprCharCheckerInfo = record
     CharBegin, CharEnd: REChar;
-    CheckerIndex: integer;
+    CheckerIndex: Integer;
   end;
   TRegExprCharCheckerInfos = array of TRegExprCharCheckerInfo;
+
+  TRegExprAnchor = (
+    raNone,     // Not anchored
+    raBOL,      // Must start at BOL
+    raEOL,      // Must start at EOL (maybe look behind)
+    raContinue, // Must start at continue pos \G
+    raOnlyOnce  // Starts with .* must match from the start pos only. Must not be tried from a later pos
+  );
+
+  TRegExprFindFixedLengthFlag = (
+    flfForceToStopAt,
+    flfReturnAtNextNil,
+    flfSkipLookAround
+  );
+  TRegExprFindFixedLengthFlags = set of TRegExprFindFixedLengthFlag;
+
+  {$IFDEF Compat}
+  TRegExprInvertCaseFunction = function(const Ch: REChar): REChar of object;
+  {$ENDIF}
+
+  {$IFDEF ComplexBraces}
+  POpLoopInfo = ^TOpLoopInfo;
+  TOpLoopInfo = record
+    Count: Integer;
+    CurrentRegInput: PRegExprChar;
+    BackTrackingAsAtom: Boolean;
+    OuterLoop: POpLoopInfo; // for nested loops
+  end;
+  {$ENDIF}
+
+
+  TRegExprBounds = record
+    GrpStart: array of PRegExprChar; // pointer to group start in InputString
+    GrpEnd: array of PRegExprChar; // pointer to group end in InputString
+  end;
+  TRegExprBoundsArray = array[0 .. RegexMaxRecursion] of TRegExprBounds;
+
+  PRegExprLookAroundInfo = ^TRegExprLookAroundInfo;
+  TRegExprLookAroundInfo = record
+    InputPos: PRegExprChar; // pointer to start of look-around in the input string
+    savedInputCurrentEnd: PRegExprChar; // pointer to start of look-around in the input string
+    IsNegative, HasMatchedToEnd: Boolean;
+    IsBackTracking: Boolean;
+    OuterInfo: PRegExprLookAroundInfo; // for nested lookaround
+  end;
+
+  TRegExprGroupName = record
+    Name: RegExprString;
+    Index: Integer;
+  end;
+
+  { TRegExprGroupNameList }
+
+  TRegExprGroupNameList = object
+    Names: array of TRegExprGroupName;
+    NameCount: Integer;
+    // get index of group (subexpression) by name, to support named groups
+    // like in Python: (?P<name>regex)
+    function MatchIndexFromName(const AName: RegExprString): Integer;
+    procedure Clear;
+    procedure Add(const AName: RegExprString; AnIndex: Integer);
+  end;
 
   { TRegExpr }
 
   TRegExpr = class
   private
-    startp: array [0 .. NSUBEXP - 1] of PRegExprChar; // found expr start points
-    endp: array [0 .. NSUBEXP - 1] of PRegExprChar; // found expr end points
+    FAllowBraceWithoutMin: Boolean;
+    FAllowUnsafeLookBehind: Boolean;
+    FAllowLiteralBraceWithoutRange: Boolean;
+    FMatchesCleared: Boolean;
+    fRaiseForRuntimeError: Boolean;
+    GrpBounds: TRegExprBoundsArray;
+    GrpIndexes: array of Integer; // map global group index to _capturing_ group index
+    GrpNames: TRegExprGroupNameList; // names of groups, if non-empty
+    GrpBacktrackingAsAtom: array of Boolean; // close of group[i] has set IsBacktrackingGroupAsAtom
+    IsBacktrackingGroupAsAtom: Boolean;  // Backtracking an entire atomic group that had matched.
+    // Once the group matched it should not try any alternative matches within the group
+    // If the pattern after the group fails, then the group fails (regardless of any alternative match in the group)
 
-    GrpIndexes: array [0 .. NSUBEXP - 1] of integer;
-    GrpCount: integer;
+    GrpOpCodes: array of PRegExprChar; // pointer to opcode of group[i] (used by OP_SUBCALL*)
+    GrpCount, ParsedGrpCount: Integer;
 
     {$IFDEF ComplexBraces}
-    LoopStack: TRegExprLoopStack; // state before entering loop
-    LoopStackIdx: integer; // 0 - out of all loops
+    CurrentLoopInfoListPtr: POpLoopInfo;
     {$ENDIF}
 
     // The "internal use only" fields to pass info from compile
     // to execute that permits the execute phase to run lots faster on
     // simple cases.
-    reganchored: REChar; // is the match anchored (at beginning-of-line only)?
-    regmust: PRegExprChar; // string (pointer into program) that match must include, or nil
-    regmustlen: integer; // length of regmust string
-    regmustString: RegExprString;
-    // reganchored permits very fast decisions on suitable starting points
-    // for a match, cutting down the work a lot. Regmust permits fast rejection
-    // of lines that cannot possibly match. The regmust tests are costly enough
-    // that regcomp() supplies a regmust only if the r.e. contains something
+
+    regAnchored: TRegExprAnchor; // is the match anchored (at beginning-of-line only)?
+    // regAnchored permits very fast decisions on suitable starting points
+    // for a match, cutting down the work a lot. regMust permits fast rejection
+    // of lines that cannot possibly match. The regMust tests are costly enough
+    // that regcomp() supplies a regMust only if the r.e. contains something
     // potentially expensive (at present, the only such thing detected is * or +
-    // at the start of the r.e., which can involve a lot of backup). regmustlen is
+    // at the start of the r.e., which can involve a lot of backup). regMustLen is
     // supplied because the test in regexec() needs it and regcomp() is computing
     // it anyway.
 
+    regMust: PRegExprChar; // string (pointer into program) that match must include, or nil
+    regMustLen: Integer; // length of regMust string
+    regMustString: RegExprString; // string which must occur in match (got from regMust/regMustLen)
+    LookAroundInfoList: PRegExprLookAroundInfo;
+    //regNestedCalls: integer; // some attempt to prevent 'catastrophic backtracking' but not used
+    CurrentSubCalled: Integer;
+
+    FMinMatchLen: integer;
     {$IFDEF UseFirstCharSet}
     FirstCharSet: TRegExprCharset;
-    FirstCharArray: array[byte] of boolean;
+    FirstCharArray: array[Byte] of Boolean;
     {$ENDIF}
 
     // work variables for Exec routines - save stack in recursion
-    reginput: PRegExprChar; // String-input pointer.
-    fInputStart: PRegExprChar; // Pointer to first char of input string.
-    fInputEnd: PRegExprChar; // Pointer to char AFTER last char of input string
-    fRegexStart: PRegExprChar;
-    fRegexEnd: PRegExprChar;
+    regInput: PRegExprChar; // pointer to currently handling char of input string
+    fInputStart: PRegExprChar; // pointer to first char of input string
+
+    fInputContinue: PRegExprChar; // pointer to char specified with Exec(AOffset), or start pos of ExecNext
+    fInputEnd: PRegExprChar; // pointer after last char of input string
+    fInputCurrentEnd: PRegExprChar; // pointer after last char of the current visible part of input string (can be limited by look-behind)
+    fRegexStart: PRegExprChar; // pointer to first char of regex
+    fRegexEnd: PRegExprChar; // pointer after last char of regex
+    regRecursion: Integer; // current level of recursion (?R) (?1); always 0 if no recursion is used
 
     // work variables for compiler's routines
-    regparse: PRegExprChar; // Input-scan pointer.
-    regnpar: integer; // Count of () brackets.
-    regdummy: REChar;
-    regcode: PRegExprChar; // Code-emit pointer; @regdummy = don't.
-    regsize: integer; // Total programm size in REChars.
-    regExactlyLen: PLongInt;
-    regexpBegin: PRegExprChar; // only for error handling. Contains pointer to beginning of r.e. while compiling
-    regexpIsCompiled: boolean; // true if r.e. successfully compiled
-    fSecondPass: boolean;
+    regParse: PRegExprChar; // pointer to currently handling char of regex
+    regNumBrackets: Integer; // count of () brackets
+    regDummy: array [0..8 div SizeOf(REChar)] of REChar; // dummy pointer, used to detect 1st/2nd pass of Compile
+                      // if p=@regDummy, it is pass-1: opcode memory is not yet allocated
+    programm: PRegExprChar; // pointer to opcode, =nil in pass-1
+    regCode: PRegExprChar; // pointer to last emitted opcode; changing in pass-2, but =@regDummy in pass-1
+    regCodeSize: Integer; // total opcode size in REChars
+    regCodeWork: PRegExprChar; // pointer to opcode, to first code after MAGIC
+    regExactlyLen: PLongInt; // pointer to length of substring of OP_EXACTLY* inside opcode
+    fSecondPass: Boolean; // true inside pass-2 of Compile
 
-    // programm is essentially a linear encoding
-    // of a nondeterministic finite-state machine (aka syntax charts or
-    // "railroad normal form" in parsing technology). Each node is an opcode
-    // plus a "next" pointer, possibly plus an operand. "Next" pointers of
-    // all nodes except BRANCH implement concatenation; a "next" pointer with
-    // a BRANCH on both ends of it connects two alternatives. (Here we
-    // have one of the subtle syntax dependencies: an individual BRANCH (as
-    // opposed to a collection of them) is never concatenated with anything
-    // because of operator precedence.) The operand of some types of node is
-    // a literal string; for others, it is a node leading into a sub-FSM. In
-    // particular, the operand of a BRANCH node is the first node of the branch.
-    // (NB this is *not* a tree structure: the tail of the branch connects
-    // to the thing following the set of BRANCHes.) The opcodes are:
-    programm: PRegExprChar; // Unwarranted chumminess with compiler.
-
-    fExpression: RegExprString; // source of compiled r.e.
+    fExpression: RegExprString; // regex string
     fInputString: RegExprString; // input string
-    fLastError: integer; // see Error, LastError
+    fLastError: Integer; // Error call sets code of LastError
     fLastErrorOpcode: TREOp;
+    fLastErrorSymbol: REChar;
 
-    fModifiers: TRegExprModifiers; // modifiers
+    fModifiers: TRegExprModifiers; // regex modifiers
     fCompModifiers: TRegExprModifiers; // compiler's copy of modifiers
     fProgModifiers: TRegExprModifiers; // modifiers values from last programm compilation
 
+    {$IFDEF UseSpaceChars}
     fSpaceChars: RegExprString;
+    {$ENDIF}
+    {$IFDEF UseWordChars}
     fWordChars: RegExprString;
-    fInvertCase: TRegExprInvertCaseFunction;
+    {$ENDIF}
 
+    {$IFDEF UseLineSep}
     fLineSeparators: RegExprString;
-    fLinePairedSeparatorAssigned: boolean;
-    fLinePairedSeparatorHead, fLinePairedSeparatorTail: REChar;
-
-    FReplaceLineEnd: RegExprString; // string to use for "\n" in Substitute method
-    FUseOsLineEndOnReplace: boolean; // use OS LineBreak chars (LF or CRLF) for FReplaceLineEnd
-
-    fSlowChecksSizeMax: integer;
-    // use ASlowChecks=True in Exec() only when Length(InputString)<SlowChecksSizeMax
-    // ASlowChecks enables to use regmustString optimization
-
-    {$IFNDEF UniCode}
-    fLineSepArray: array[byte] of boolean;
     {$ENDIF}
-    {$IFDEF UnicodeWordDetection}
-    FUseUnicodeWordDetection: boolean;
+
+    fUsePairedBreak: Boolean;
+    fReplaceLineEnd: RegExprString; // string to use for "\n" in Substitute method
+
+    fSlowChecksSizeMax: Integer;
+    // Exec() param ASlowChecks is set to True, when Length(InputString)<SlowChecksSizeMax
+    // This ASlowChecks enables to use regMustString optimization
+
+    {$IFDEF UseLineSep}
+      {$IFNDEF UnicodeRE}
+      fLineSepArray: array[Byte] of Boolean;
+      {$ENDIF}
     {$ENDIF}
-    FEmptyInputRaisesError : Boolean;
-    
+
     CharCheckers: TRegExprCharCheckerArray;
     CharCheckerInfos: TRegExprCharCheckerInfos;
-    CheckerIndex_Word: byte;
-    CheckerIndex_NotWord: byte;
-    CheckerIndex_Digit: byte;
-    CheckerIndex_NotDigit: byte;
-    CheckerIndex_Space: byte;
-    CheckerIndex_NotSpace: byte;
-    CheckerIndex_HorzSep: byte;
-    CheckerIndex_NotHorzSep: byte;
-    CheckerIndex_VertSep: byte;
-    CheckerIndex_NotVertSep: byte;
-    CheckerIndex_LowerAZ: byte;
-    CheckerIndex_UpperAZ: byte;
+    CheckerIndex_Word: Byte;
+    CheckerIndex_NotWord: Byte;
+    CheckerIndex_Digit: Byte;
+    CheckerIndex_NotDigit: Byte;
+    CheckerIndex_Space: Byte;
+    CheckerIndex_NotSpace: Byte;
+    CheckerIndex_HorzSep: Byte;
+    CheckerIndex_NotHorzSep: Byte;
+    CheckerIndex_VertSep: Byte;
+    CheckerIndex_NotVertSep: Byte;
+    CheckerIndex_LowerAZ: Byte;
+    CheckerIndex_UpperAZ: Byte;
+    CheckerIndex_AnyLineBreak: Byte;
+    {$IFDEF RegExpWithStackOverflowCheck_DecStack_Frame}
+    StackLimit: Pointer;
+    {$ENDIF}
+
+    {$IFDEF Compat}
+    fUseUnicodeWordDetection: Boolean;
+    fInvertCase: TRegExprInvertCaseFunction;
+    fEmptyInputRaisesError: Boolean;
+    fUseOsLineEndOnReplace: Boolean;
+    function OldInvertCase(const Ch: REChar): REChar;
+    function GetLinePairedSeparator: RegExprString;
+    procedure SetLinePairedSeparator(const AValue: RegExprString);
+    procedure SetUseOsLineEndOnReplace(AValue: Boolean);
+    {$ENDIF}
 
     procedure InitCharCheckers;
-    function CharChecker_Word(ch: REChar): boolean;
-    function CharChecker_NotWord(ch: REChar): boolean;
-    function CharChecker_Space(ch: REChar): boolean;
-    function CharChecker_NotSpace(ch: REChar): boolean;
-    function CharChecker_Digit(ch: REChar): boolean;
-    function CharChecker_NotDigit(ch: REChar): boolean;
-    function CharChecker_HorzSep(ch: REChar): boolean;
-    function CharChecker_NotHorzSep(ch: REChar): boolean;
-    function CharChecker_VertSep(ch: REChar): boolean;
-    function CharChecker_NotVertSep(ch: REChar): boolean;
-    function CharChecker_LowerAZ(ch: REChar): boolean;
-    function CharChecker_UpperAZ(ch: REChar): boolean;
+    function CharChecker_Word(ch: REChar): Boolean;
+    function CharChecker_NotWord(ch: REChar): Boolean;
+    function CharChecker_Space(ch: REChar): Boolean;
+    function CharChecker_NotSpace(ch: REChar): Boolean;
+    function CharChecker_Digit(ch: REChar): Boolean;
+    function CharChecker_NotDigit(ch: REChar): Boolean;
+    function CharChecker_HorzSep(ch: REChar): Boolean;
+    function CharChecker_NotHorzSep(ch: REChar): Boolean;
+    function CharChecker_VertSep(ch: REChar): Boolean;
+    function CharChecker_NotVertSep(ch: REChar): Boolean;
+    function CharChecker_AnyLineBreak(ch: REChar): Boolean;
+    function CharChecker_LowerAZ(ch: REChar): Boolean;
+    function CharChecker_UpperAZ(ch: REChar): Boolean;
+    function DumpCheckerIndex(N: Byte): RegExprString;
+    function DumpCategoryChars(ch, ch2: REChar; Positive: Boolean): RegExprString;
 
-    procedure ClearMatches; {$IFDEF InlineFuncs}inline;{$ENDIF}
-    procedure ClearInternalIndexes; {$IFDEF InlineFuncs}inline;{$ENDIF}
-    function FindInCharClass(ABuffer: PRegExprChar; AChar: REChar; AIgnoreCase: boolean): boolean;
-    procedure GetCharSetFromCharClass(ABuffer: PRegExprChar; AIgnoreCase: boolean; var ARes: TRegExprCharset);
-    procedure GetCharSetFromSpaceChars(var ARes: TRegExprCharset);
-    procedure GetCharSetFromWordChars(var ARes: TRegExprCharSet);
-    function IsWordChar(AChar: REChar): boolean; {$IFDEF InlineFuncs}inline;{$ENDIF}
-    function IsSpaceChar(AChar: REChar): boolean; {$IFDEF InlineFuncs}inline;{$ENDIF}
-    function IsCustomLineSeparator(AChar: REChar): boolean; {$IFDEF InlineFuncs}inline;{$ENDIF}
+    procedure ClearMatches;
+    procedure ClearInternalExecData;
+    procedure InitInternalGroupData;
+    function FindInCharClass(ABuffer: PRegExprChar; AChar: REChar; AIgnoreCase: Boolean): Boolean;
+    procedure GetCharSetFromCharClass(ABuffer: PRegExprChar; AIgnoreCase: Boolean; var ARes: TRegExprCharset);
+    procedure GetCharSetFromSpaceChars(var ARes: TRegExprCharset); {$IFDEF InlineFuncs}inline;{$ENDIF}
+    procedure GetCharSetFromWordChars(var ARes: TRegExprCharSet); {$IFDEF InlineFuncs}inline;{$ENDIF}
+    function IsWordChar(AChar: REChar): Boolean; {$IFDEF InlineFuncs}inline;{$ENDIF}
+    function IsSpaceChar(AChar: REChar): Boolean; {$IFDEF InlineFuncs}inline;{$ENDIF}
+    function IsCustomLineSeparator(AChar: REChar): Boolean; {$IFDEF InlineFuncs}inline;{$ENDIF}
+    {$IFDEF UseLineSep}
     procedure InitLineSepArray;
+    {$ENDIF}
+    procedure FindGroupName(APtr, AEndPtr: PRegExprChar; AEndChar: REChar; var AName: RegExprString);
 
     // Mark programm as having to be [re]compiled
     procedure InvalidateProgramm;
 
-    // Check if we can use precompiled r.e. or
-    // [re]compile it if something changed
-    function IsProgrammOk: boolean; // ###0.941
+    // Check if we can use compiled regex, compile it if something changed
+    function IsProgrammOk: Boolean;
 
     procedure SetExpression(const AStr: RegExprString);
 
     function GetModifierStr: RegExprString;
     procedure SetModifierStr(const AStr: RegExprString);
-    function GetModifierG: boolean;
-    function GetModifierI: boolean;
-    function GetModifierM: boolean;
-    function GetModifierR: boolean;
-    function GetModifierS: boolean;
-    function GetModifierX: boolean;
-    procedure SetModifierG(AValue: boolean);
-    procedure SetModifierI(AValue: boolean);
-    procedure SetModifierM(AValue: boolean);
-    procedure SetModifierR(AValue: boolean);
-    procedure SetModifierS(AValue: boolean);
-    procedure SetModifierX(AValue: boolean);
-
-    // Default handler raises exception ERegExpr with
-    // Message = ErrorMsg (AErrorID), ErrorCode = AErrorID
-    // and CompilerErrorPos = value of property CompilerErrorPos.
-    procedure Error(AErrorID: integer); virtual; // error handler.
+    function GetModifierG: Boolean;
+    function GetModifierI: Boolean;
+    function GetModifierM: Boolean;
+    function GetModifierR: Boolean;
+    function GetModifierS: Boolean;
+    function GetModifierX: Boolean;
+    procedure SetModifierG(AValue: Boolean);
+    procedure SetModifierI(AValue: Boolean);
+    procedure SetModifierM(AValue: Boolean);
+    procedure SetModifierR(AValue: Boolean);
+    procedure SetModifierS(AValue: Boolean);
+    procedure SetModifierX(AValue: Boolean);
 
     { ==================== Compiler section =================== }
     // compile a regular expression into internal code
-    function CompileRegExpr(ARegExp: PRegExprChar): boolean;
-    procedure SetUseOsLineEndOnReplace(AValue: boolean);
+    function CompileRegExpr(ARegExp: PRegExprChar): Boolean;
 
     // set the next-pointer at the end of a node chain
     procedure Tail(p: PRegExprChar; val: PRegExprChar);
@@ -365,85 +517,120 @@ type
     // regnode - emit a node, return location
     function EmitNode(op: TREOp): PRegExprChar;
 
+    // emit OP_BRANCH (and fillchars)
+    function EmitBranch: PRegExprChar; {$IFDEF FPC}inline;{$ENDIF}
+
     // emit (if appropriate) a byte of code
-    procedure EmitC(ch: REChar);
+    procedure EmitC(ch: REChar); {$IFDEF InlineFuncs}inline;{$ENDIF}
 
     // emit LongInt value
-    procedure EmitInt(AValue: LongInt);
+    procedure EmitInt(AValue: LongInt); {$IFDEF InlineFuncs}inline;{$ENDIF}
+
+    // for groups
+    function EmitNodeWithGroupIndex(op: TREOp; AIndex: Integer): PRegExprChar;
+
+    // emit back-reference to group
+    function EmitGroupRef(AIndex: Integer; AIgnoreCase: Boolean): PRegExprChar;
+
+    {$IFDEF FastUnicodeData}
+    procedure FindCategoryName(var scan: PRegExprChar; var ch1, ch2: REChar);
+    function EmitCategoryMain(APositive: Boolean): PRegExprChar;
+    {$ENDIF}
 
     // insert an operator in front of already-emitted operand
     // Means relocating the operand.
-    procedure InsertOperator(op: TREOp; opnd: PRegExprChar; sz: integer);
-    // ###0.90
+    procedure InsertOperator(op: TREOp; opnd: PRegExprChar; sz: Integer);
+    procedure RemoveOperator(opnd: PRegExprChar; sz: Integer);
 
     // regular expression, i.e. main body or parenthesized thing
-    function ParseReg(paren: integer; var flagp: integer): PRegExprChar;
+    function ParseReg(InBrackets: Boolean; var FlagParse: Integer): PRegExprChar;
+    function DoParseReg(InBrackets, IndexBrackets: Boolean; var FlagParse: Integer; BeginGroupOp, EndGroupOP: TReOp): PRegExprChar;
 
     // one alternative of an | operator
-    function ParseBranch(var flagp: integer): PRegExprChar;
+    function ParseBranch(var FlagParse: Integer): PRegExprChar;
+
+    procedure MaybeGuardBranchPiece(piece: PRegExprChar);
 
     // something followed by possible [*+?]
-    function ParsePiece(var flagp: integer): PRegExprChar;
+    function ParsePiece(var FlagParse: Integer): PRegExprChar;
 
-    function HexDig(Ch: REChar): integer;
+    function HexDig(Ch: REChar): Integer;
 
-    function UnQuoteChar(var APtr: PRegExprChar): REChar;
+    function UnQuoteChar(var APtr, AEnd: PRegExprChar): REChar;
 
     // the lowest level
-    function ParseAtom(var flagp: integer): PRegExprChar;
+    function ParseAtom(var FlagParse: Integer): PRegExprChar;
 
     // current pos in r.e. - for error hanling
     function GetCompilerErrorPos: PtrInt;
 
-    {$IFDEF UseFirstCharSet} // ###0.929
+    {$IFDEF UseFirstCharSet}
     procedure FillFirstCharSet(prog: PRegExprChar);
     {$ENDIF}
+
+    function IsPartFixedLength(var prog: PRegExprChar; var op: TREOp; var AMinLen, AMaxLen: integer; StopAt: TREOp; StopMaxProg: PRegExprChar; Flags: TRegExprFindFixedLengthFlags): boolean;
+
     { ===================== Matching section =================== }
     // repeatedly match something simple, report how many
-    function regrepeat(p: PRegExprChar; AMax: integer): integer;
+    function FindRepeated(p: PRegExprChar; AMax: Integer): Integer;
 
     // dig the "next" pointer out of a node
-    function regnext(p: PRegExprChar): PRegExprChar;
+    function regNext(p: PRegExprChar): PRegExprChar;
+    function regNextQuick(p: PRegExprChar): PRegExprChar; {$IFDEF FPC}inline;{$ENDIF}
+
+    // dig the "last" pointer out of a chain of node
+    function regLast(p: PRegExprChar): PRegExprChar;
 
     // recursively matching routine
-    function MatchPrim(prog: PRegExprChar): boolean;
+    function MatchPrim(prog: PRegExprChar): Boolean;
 
     // match at specific position only, called from ExecPrim
-    function MatchAtOnePos(APos: PRegExprChar): boolean; {$IFDEF InlineFuncs}inline;{$ENDIF}
+    function MatchAtOnePos(APos: PRegExprChar): Boolean; {$IFDEF InlineFuncs}inline;{$ENDIF}
 
     // Exec for stored InputString
-    function ExecPrim(AOffset: integer; ATryOnce, ASlowChecks, ABackward: boolean): boolean;
+    function ExecPrim(AOffset: Integer; ASlowChecks, ABackward: Boolean; ATryMatchOnlyStartingBefore: Integer): Boolean; {$IFDEF InlineFuncs}inline;{$ENDIF}
+    function ExecPrimProtected(AOffset: Integer; ASlowChecks, ABackward: Boolean; ATryMatchOnlyStartingBefore: Integer): Boolean;
 
-    {$IFDEF RegExpPCodeDump}
-    function DumpOp(op: TREOp): RegExprString;
-    {$ENDIF}
-    function GetSubExprCount: integer;
-    function GetMatchPos(Idx: integer): PtrInt;
-    function GetMatchLen(Idx: integer): PtrInt;
-    function GetMatch(Idx: integer): RegExprString;
+    function GetSubExprCount: Integer;
+    function GetMatchPos(Idx: Integer): PtrInt;
+    function GetMatchLen(Idx: Integer): PtrInt;
+    function GetMatch(Idx: Integer): RegExprString;
 
     procedure SetInputString(const AInputString: RegExprString);
+    procedure SetInputRange(AStart, AEnd, AContinueAnchor: PRegExprChar);
+
+    {$IFDEF UseLineSep}
     procedure SetLineSeparators(const AStr: RegExprString);
-    procedure SetLinePairedSeparator(const AStr: RegExprString);
-    function GetLinePairedSeparator: RegExprString;
+    {$ENDIF}
+    procedure SetUsePairedBreak(AValue: Boolean);
+
+  protected
+    // Default handler raises exception ERegExpr with
+    // Message = ErrorMsg (AErrorID), ErrorCode = AErrorID
+    // and CompilerErrorPos = value of property CompilerErrorPos.
+    procedure Error(AErrorID: Integer); virtual; // error handler.
 
   public
-    constructor Create; overload;
+    constructor Create; {$IFDEF OverMeth} overload;
     constructor Create(const AExpression: RegExprString); overload;
+    {$ENDIF}
     destructor Destroy; override;
 
-    class function VersionMajor: integer;
-    class function VersionMinor: integer;
+    class function VersionMajor: Integer;
+    class function VersionMinor: Integer;
 
     // match a programm against a string AInputString
-    // !!! Exec store AInputString into InputString property
-    // For Delphi 5 and higher available overloaded versions - first without
-    // parameter (uses already assigned to InputString property value)
-    // and second that has int parameter and is same as ExecPos
-    function Exec(const AInputString: RegExprString): boolean; overload;
-    function Exec: boolean; overload;
-    function Exec(AOffset: integer): boolean; overload;
+    // Exec stores AInputString into InputString property
+    // For Delphi 5 and higher overloaded versions are available: first without
+    // parameter (uses already assigned InputString property value)
+    // and second has int parameter, same as for ExecPos
+    function Exec(const AInputString: RegExprString): Boolean;
+    {$IFDEF OverMeth}overload;{$endif} {$IFDEF InlineFuncs}inline;{$ENDIF}
 
+    {$IFDEF OverMeth}
+    function Exec: Boolean; overload; {$IFDEF InlineFuncs}inline;{$ENDIF}
+    function Exec(AOffset: Integer): Boolean; overload; {$IFDEF InlineFuncs}inline;{$ENDIF}
+    {$ENDIF}
 
     // find next match:
     // ExecNext;
@@ -454,14 +641,21 @@ type
     // Raises exception if used without preceeding SUCCESSFUL call to
     // Exec* (Exec, ExecPos, ExecNext). So You always must use something like
     // if Exec (InputString) then repeat { proceed results} until not ExecNext;
-    function ExecNext: boolean; overload;
-    function ExecNext(ABackward: boolean): boolean; overload;
+    function ExecNext(ABackward: Boolean {$IFDEF DefParam} = False{$ENDIF}): Boolean;
 
     // find match for InputString starting from AOffset position
     // (AOffset=1 - first char of InputString)
-    function ExecPos(AOffset: integer = 1): boolean; overload;
-    function ExecPos(AOffset: integer; ATryOnce: boolean): boolean; overload;
-    function ExecPos(AOffset: integer; ATryOnce, ABackward: boolean): boolean; overload;
+    function ExecPos(AOffset: Integer {$IFDEF DefParam} = 1{$ENDIF}): Boolean;
+    {$IFDEF OverMeth}overload;{$endif} {$IFDEF InlineFuncs}inline;{$ENDIF}
+
+    {$IFDEF OverMeth}
+    // find match for InputString at AOffset.
+    // if ATryOnce=True then only match exactly at AOffset (like anchor \G)
+    // if ATryMatchOnlyStartingBefore then only when the match can start before
+    // that position: Result := MatchPos[0] < ATryMatchOnlyStartingBefore;
+    function ExecPos(AOffset: Integer; ATryOnce, ABackward: Boolean): Boolean; overload; {$IFDEF InlineFuncs}inline;{$ENDIF}
+    function ExecPos(AOffset, ATryMatchOnlyStartingBefore: Integer): Boolean; overload; {$IFDEF InlineFuncs}inline;{$ENDIF}
+    {$ENDIF}
 
     // Returns ATemplate with '$&' or '$0' replaced by whole r.e.
     // occurence and '$1'...'$nn' replaced by subexpression with given index.
@@ -481,11 +675,11 @@ type
 
     function Replace(const AInputStr: RegExprString;
       const AReplaceStr: RegExprString;
-      AUseSubstitution: boolean = False) // ###0.946
-      : RegExprString; overload;
+      AUseSubstitution: Boolean{$IFDEF DefParam} = False{$ENDIF})
+      : RegExprString; {$IFDEF OverMeth} overload;
     function Replace(const AInputStr: RegExprString;
       AReplaceFunc: TRegExprReplaceFunction): RegExprString; overload;
-
+    {$ENDIF}
     // Returns AInputStr with r.e. occurencies replaced by AReplaceStr.
     // If AUseSubstitution is true, then AReplaceStr will be used
     // as template for Substitution methods.
@@ -501,26 +695,39 @@ type
     function ReplaceEx(const AInputStr: RegExprString;
       AReplaceFunc: TRegExprReplaceFunction): RegExprString;
 
+    {$IFDEF Compat}
+    function ExecPos(AOffset: Integer; ATryOnce: Boolean): Boolean; overload; deprecated 'Use modern form of ExecPos()';
+    class function InvertCaseFunction(const Ch: REChar): REChar; deprecated 'This has no effect now';
+    property InvertCase: TRegExprInvertCaseFunction read fInvertCase write fInvertCase; deprecated 'This has no effect now';
+    property UseUnicodeWordDetection: Boolean read fUseUnicodeWordDetection write fUseUnicodeWordDetection; deprecated 'This has no effect, use {$DEFINE UnicodeRE} instead';
+    property LinePairedSeparator: RegExprString read GetLinePairedSeparator write SetLinePairedSeparator; deprecated 'This has no effect now';
+    property EmptyInputRaisesError: Boolean read fEmptyInputRaisesError write fEmptyInputRaisesError; deprecated 'This has no effect now';
+    property UseOsLineEndOnReplace: Boolean read fUseOsLineEndOnReplace write SetUseOsLineEndOnReplace; deprecated 'Use property ReplaceLineEnd instead';
+    {$ENDIF}
+
     // Returns ID of last error, 0 if no errors (unusable if
     // Error method raises exception) and clear internal status
     // into 0 (no errors).
-    function LastError: integer;
+    function LastError: Integer;
 
     // Returns Error message for error with ID = AErrorID.
-    function ErrorMsg(AErrorID: integer): RegExprString; virtual;
+    function ErrorMsg(AErrorID: Integer): RegExprString; virtual;
 
-    // Converts Ch into upper case if it in lower case or in lower
-    // if it in upper (uses current system local setings)
-    class function InvertCaseFunction(const Ch: REChar): REChar;
-
-    // [Re]compile r.e. Useful for example for GUI r.e. editors (to check
-    // all properties validity).
-    procedure Compile; // ###0.941
+    // Re-compile regex
+    procedure Compile;
 
     {$IFDEF RegExpPCodeDump}
-    // dump a compiled regexp in vaguely comprehensible form
-    function Dump: RegExprString;
+    // Show compiled regex in textual form
+    function Dump(Indent: Integer = 0): RegExprString;
+    // Show single opcode in textual form
+    function DumpOp(op: TREOp): RegExprString;
     {$ENDIF}
+
+    function IsCompiled: Boolean; {$IFDEF InlineFuncs}inline;{$ENDIF}
+
+    // Opcode contains only operations for fixed match length: EXACTLY*, ANY*, etc
+    function IsFixedLength(var op: TREOp; var ALen: Integer): Boolean;
+    function IsFixedLengthEx(var op: TREOp; var AMinLen, AMaxLen: integer): boolean;
 
     // Regular expression.
     // For optimization, TRegExpr will automatically compiles it into 'P-code'
@@ -539,17 +746,20 @@ type
     // (by defaul Error raises exception ERegExpr).
     property ModifierStr: RegExprString read GetModifierStr write SetModifierStr;
 
-    property ModifierI: boolean read GetModifierI write SetModifierI;
-    property ModifierR: boolean read GetModifierR write SetModifierR;
-    property ModifierS: boolean read GetModifierS write SetModifierS;
-    property ModifierG: boolean read GetModifierG write SetModifierG;
-    property ModifierM: boolean read GetModifierM write SetModifierM;
-    property ModifierX: boolean read GetModifierX write SetModifierX;
+    property ModifierI: Boolean read GetModifierI write SetModifierI;
+    property ModifierR: Boolean read GetModifierR write SetModifierR;
+    property ModifierS: Boolean read GetModifierS write SetModifierS;
+    property ModifierG: Boolean read GetModifierG write SetModifierG;
+    property ModifierM: Boolean read GetModifierM write SetModifierM;
+    property ModifierX: Boolean read GetModifierX write SetModifierX;
 
     // returns current input string (from last Exec call or last assign
     // to this property).
     // Any assignment to this property clear Match* properties !
     property InputString: RegExprString read fInputString write SetInputString;
+    // SetInputSubString
+    // Only looks at copy(AInputString, AInputStartPos, AInputLen)
+    procedure SetInputSubString(const AInputString: RegExprString; AInputStartPos, AInputLen: Integer);
 
     // Number of subexpressions has been found in last Exec* call.
     // If there are no subexpr. but whole expr was found (Exec* returned True),
@@ -563,14 +773,14 @@ type
     // Exec ('23'): SubExprMatchCount=2, Match[0]='23', [1]='', [2]='3'
     // Exec ('2'): SubExprMatchCount=0, Match[0]='2'
     // Exec ('7') - return False: SubExprMatchCount=-1
-    property SubExprMatchCount: integer read GetSubExprCount;
+    property SubExprMatchCount: Integer read GetSubExprCount;
 
     // pos of entrance subexpr. #Idx into tested in last Exec*
     // string. First subexpr. has Idx=1, last - MatchCount,
     // whole r.e. has Idx=0.
     // Returns -1 if in r.e. no such subexpr. or this subexpr.
     // not found in input string.
-    property MatchPos[Idx: integer]: PtrInt read GetMatchPos;
+    property MatchPos[Idx: Integer]: PtrInt read GetMatchPos;
 
     // len of entrance subexpr. #Idx r.e. into tested in last Exec*
     // string. First subexpr. has Idx=1, last - MatchCount,
@@ -578,65 +788,69 @@ type
     // Returns -1 if in r.e. no such subexpr. or this subexpr.
     // not found in input string.
     // Remember - MatchLen may be 0 (if r.e. match empty string) !
-    property MatchLen[Idx: integer]: PtrInt read GetMatchLen;
+    property MatchLen[Idx: Integer]: PtrInt read GetMatchLen;
 
     // == copy (InputString, MatchPos [Idx], MatchLen [Idx])
     // Returns '' if in r.e. no such subexpr. or this subexpr.
     // not found in input string.
-    property Match[Idx: integer]: RegExprString read GetMatch;
+    property Match[Idx: Integer]: RegExprString read GetMatch;
+
+    // get index of group (subexpression) by name, to support named groups
+    // like in Python: (?P<name>regex)
+    function MatchIndexFromName(const AName: RegExprString): Integer;
+
+    function MatchFromName(const AName: RegExprString): RegExprString;
 
     // Returns position in r.e. where compiler stopped.
     // Useful for error diagnostics
     property CompilerErrorPos: PtrInt read GetCompilerErrorPos;
 
+    {$IFDEF UseSpaceChars}
     // Contains chars, treated as /s (initially filled with RegExprSpaceChars
     // global constant)
     property SpaceChars: RegExprString read fSpaceChars write fSpaceChars;
-    // ###0.927
+    {$ENDIF}
 
+    {$IFDEF UseWordChars}
     // Contains chars, treated as /w (initially filled with RegExprWordChars
     // global constant)
     property WordChars: RegExprString read fWordChars write fWordChars;
-    // ###0.929
-
-    {$IFDEF UnicodeWordDetection}
-    // If set to true, in addition to using WordChars, a heuristic to detect unicode word letters is used for \w
-    property UseUnicodeWordDetection: boolean read FUseUnicodeWordDetection write FUseUnicodeWordDetection;
     {$ENDIF}
+
+    {$IFDEF UseLineSep}
     // line separators (like \n in Unix)
-    property LineSeparators: RegExprString read fLineSeparators write SetLineSeparators; // ###0.941
+    property LineSeparators: RegExprString read fLineSeparators write SetLineSeparators;
+    {$ENDIF}
 
-    // paired line separator (like \r\n in DOS and Windows).
-    // must contain exactly two chars or no chars at all
-    property LinePairedSeparator: RegExprString read GetLinePairedSeparator write SetLinePairedSeparator; // ###0.941
+    // support paired line-break CR LF
+    property UseLinePairedBreak: Boolean read fUsePairedBreak write SetUsePairedBreak;
 
-    // Set this property if you want to override case-insensitive functionality.
-    // Create set it to RegExprInvertCaseFunction (InvertCaseFunction by default)
-    property InvertCase: TRegExprInvertCaseFunction read fInvertCase write fInvertCase; // ##0.935
+    property ReplaceLineEnd: RegExprString read fReplaceLineEnd write fReplaceLineEnd;
 
-    // Use OS line end on replace or not. Default is True for backwards compatibility.
-    // Set to false to use #10.
-    property UseOsLineEndOnReplace: boolean read FUseOsLineEndOnReplace write SetUseOsLineEndOnReplace;
+    property SlowChecksSizeMax: Integer read fSlowChecksSizeMax write fSlowChecksSizeMax;
 
-    property SlowChecksSizeMax: integer read fSlowChecksSizeMax write fSlowChecksSizeMax;
+    // Errors during Exec() return false and set LastError. This option allows
+    // them to raise an Exception
+    property RaiseForRuntimeError: Boolean read fRaiseForRuntimeError write fRaiseForRuntimeError;
 
-     // Raise error when input string is empty
-    Property EmptyInputRaisesError : Boolean Read FEmptyInputRaisesError Write FEmptyInputRaisesError;
+    property AllowUnsafeLookBehind: Boolean read FAllowUnsafeLookBehind write FAllowUnsafeLookBehind;
+
+    // Make sure a { always is a range / don't allow unescaped literal usage
+    property AllowLiteralBraceWithoutRange: Boolean read FAllowLiteralBraceWithoutRange write FAllowLiteralBraceWithoutRange;
+    // support {,123} defaulting the min-matches to 0
+    property AllowBraceWithoutMin: Boolean read FAllowBraceWithoutMin write FAllowBraceWithoutMin;
   end;
 
 type
   ERegExpr = class(Exception)
   public
-    ErrorCode: integer;
+    ErrorCode: Integer;
     CompilerErrorPos: PtrInt;
   end;
 
-const
-  RegExprInvertCaseFunction: TRegExprInvertCaseFunction = nil;
-
   // true if string AInputString match regular expression ARegExpr
   // ! will raise exeption if syntax errors in ARegExpr
-function ExecRegExpr(const ARegExpr, AInputStr: RegExprString): boolean;
+function ExecRegExpr(const ARegExpr, AInputStr: RegExprString): Boolean;
 
 // Split AInputStr into APieces by r.e. ARegExpr occurencies
 procedure SplitRegExpr(const ARegExpr, AInputStr: RegExprString;
@@ -653,7 +867,8 @@ procedure SplitRegExpr(const ARegExpr, AInputStr: RegExprString;
 // 'BLOCK( test1)', 'def "$1" value "$2"')
 // will return:  def "$1" value "$2"
 function ReplaceRegExpr(const ARegExpr, AInputStr, AReplaceStr: RegExprString;
-  AUseSubstitution: boolean = False): RegExprString; overload; // ###0.947
+  AUseSubstitution: Boolean{$IFDEF DefParam} = False{$ENDIF}): RegExprString;
+{$IFDEF OverMeth}overload;
 
 // Alternate form allowing to set more parameters.
 
@@ -672,7 +887,7 @@ type
 
 function ReplaceRegExpr(const ARegExpr, AInputStr, AReplaceStr: RegExprString;
   Options: TRegexReplaceOptions): RegExprString; overload;
-
+{$ENDIF}
 // Replace all metachars with its safe representation,
 // for example 'abc$cd.(' converts into 'abc\$cd\.\('
 // This function useful for r.e. autogeneration from
@@ -693,50 +908,93 @@ function QuoteRegExprMetaChars(const AStr: RegExprString): RegExprString;
 // Returns
 // 0      Success. No unbalanced brackets was found;
 // -1     There are not enough closing brackets ')';
-// -(n+1) At position n was found opening '[' without  //###0.942
+// -(n+1) At position n was found opening '[' without
 // corresponding closing ']';
 // n      At position n was found closing bracket ')' without
 // corresponding opening '('.
 // If Result <> 0, then ASubExpr can contain empty items or illegal ones
-function RegExprSubExpressions(const ARegExpr: string; ASubExprs: TStrings;
-  AExtendedSyntax: boolean= False): integer;
+function RegExprSubExpressions(const ARegExpr: RegExprString; ASubExprs: TStrings;
+  AExtendedSyntax: Boolean{$IFDEF DefParam} = False{$ENDIF}): Integer;
 
 implementation
 
-
-{$IFDEF UnicodeWordDetection}
+{$IFDEF FastUnicodeData}
 uses
-  UnicodeData;
+  regexpr_unicodedata;
 {$ENDIF}
 
 const
   // TRegExpr.VersionMajor/Minor return values of these constants:
-  REVersionMajor = 0;
-  REVersionMinor = 987;
+  REVersionMajor = 1;
+  REVersionMinor = 182;
 
   OpKind_End = REChar(1);
   OpKind_MetaClass = REChar(2);
   OpKind_Range = REChar(3);
   OpKind_Char = REChar(4);
+  OpKind_CategoryYes = REChar(5);
+  OpKind_CategoryNo = REChar(6);
 
   RegExprAllSet = [0 .. 255];
+  RegExprWordSet = [Ord('a') .. Ord('z'), Ord('A') .. Ord('Z'), Ord('0') .. Ord('9'), Ord('_')];
   RegExprDigitSet = [Ord('0') .. Ord('9')];
   RegExprLowerAzSet = [Ord('a') .. Ord('z')];
   RegExprUpperAzSet = [Ord('A') .. Ord('Z')];
   RegExprAllAzSet = RegExprLowerAzSet + RegExprUpperAzSet;
-  RegExprLineSeparatorsSet = [$d, $a, $b, $c] {$IFDEF UniCode} + [$85] {$ENDIF};
+  RegExprSpaceSet = [Ord(' '), $9, $A, $D, $C];
+  RegExprLineSeparatorsSet = [$d, $a, $b, $c] {$IFDEF UnicodeRE} + [$85] {$ENDIF};
   RegExprHorzSeparatorsSet = [9, $20, $A0];
 
-  MaxBracesArg = $7FFFFFFF - 1; // max value for {n,m} arguments //###0.933
+{$ifdef CPU16}
+  MaxBracesArg = $7FFF - 1;
+{$else}
+  MaxBracesArg = $7FFFFFFF - 1; // max value for {n,m} arguments
+{$endif}
 
 type
   TRENextOff = PtrInt;
-  // internal Next "pointer" (offset to current p-code) //###0.933
+  // internal Next "pointer" (offset to current p-code)
   PRENextOff = ^TRENextOff;
-  // used for extracting Next "pointers" from compiled r.e. //###0.933
-  TREBracesArg = integer; // type of {m,n} arguments
+  // used for extracting Next "pointers" from compiled r.e.
+  TREBracesArg = Integer; // type of {m,n} arguments
   PREBracesArg = ^TREBracesArg;
 
+  TREGroupKind = (
+    gkNormalGroup,
+    gkNonCapturingGroup,
+    gkAtomicGroup,
+    gkNamedGroupReference,
+    gkComment,
+    gkModifierString,
+    gkLookahead,
+    gkLookaheadNeg,
+    gkLookbehind,
+    gkLookbehindNeg,
+    gkRecursion,
+    gkSubCall
+    );
+
+  TReOpLookBehindOptions = packed record
+    MatchLenMin, MatchLenMax: TREBracesArg;
+    IsGreedy: REChar;
+  end;
+  PReOpLookBehindOptions = ^TReOpLookBehindOptions;
+
+const
+  ReOpLookBehindOptionsSz = SizeOf(TReOpLookBehindOptions) div SizeOf(REChar);
+  OPT_LOOKBEHIND_NON_GREEDY = REChar(0);
+  OPT_LOOKBEHIND_GREEDY = REChar(1);
+  OPT_LOOKBEHIND_FIXED = REChar(2);
+
+// Alexey T.: handling of that define FPC_REQUIRES_PROPER_ALIGNMENT was present even 15 years ago,
+// but with it, we have failing of some RegEx tests, on ARM64 CPU.
+// If I undefine FPC_REQUIRES_PROPER_ALIGNMENT, all tests run OK on ARM64 again.
+{$ifndef sparc}
+  {$ifdef FPC_REQUIRES_PROPER_ALIGNMENT}
+    {$undef FPC_REQUIRES_PROPER_ALIGNMENT}
+    {$define USE_UNALIGNED}
+  {$endif}
+{$endif}
 const
   REOpSz = SizeOf(TREOp) div SizeOf(REChar);
   // size of OP_ command in REChars
@@ -754,6 +1012,53 @@ const
   {$ENDIF}
   RENumberSz = SizeOf(LongInt) div SizeOf(REChar);
 
+  REBranchArgSz = 2; // 2 * (REChar div REChar)
+
+type
+  TReGroupIndex = LongInt;
+  PReGroupIndex = ^TReGroupIndex;
+const
+  ReGroupIndexSz = SizeOf(TReGroupIndex) div SizeOf(REChar);
+
+type
+  PtrPair = {$IFDEF UnicodeRE} ^LongInt; {$ELSE} ^Word; {$ENDIF}
+
+function GroupDataArraySize(ARequired, ACurrent: Integer): Integer;
+begin
+  Result := ARequired;
+  if Result > ACurrent then
+    Exit;
+
+  // Keep some extra
+  if Result > ACurrent - RegexGroupCountIncrement then
+    Result := ACurrent;
+end;
+
+function IsPairedBreak(p: PRegExprChar): Boolean; {$IFDEF InlineFuncs}inline;{$ENDIF}
+const
+  cBreak = {$IFDEF UnicodeRE} $000D000A; {$ELSE} $0D0A; {$ENDIF}
+begin
+  Result := unaligned(PtrPair(p)^) = cBreak;
+end;
+
+function IsAnyLineBreak(C: REChar): Boolean; {$IFDEF InlineFuncs}inline;{$ENDIF}
+begin
+  case C of
+    #10,
+    #13,
+    #$0B,
+    #$0C
+    {$ifdef UnicodeRE}
+    , #$85
+    , #$2028
+    , #$2029
+    {$endif}:
+      Result := True;
+  else
+    Result := False;
+  end;
+end;
+
 function _FindCharInBuffer(SBegin, SEnd: PRegExprChar; Ch: REChar): PRegExprChar; {$IFDEF InlineFuncs}inline;{$ENDIF}
 begin
   while SBegin < SEnd do
@@ -768,7 +1073,7 @@ begin
   Result := nil;
 end;
 
-function IsIgnoredChar(AChar: REChar): boolean; {$IFDEF InlineFuncs}inline;{$ENDIF}
+function IsIgnoredChar(AChar: REChar): Boolean; {$IFDEF InlineFuncs}inline;{$ENDIF}
 begin
   case AChar of
     ' ', #9, #$d, #$a:
@@ -778,14 +1083,15 @@ begin
   end;
 end;
 
-function _IsMetaChar(AChar: REChar): boolean; {$IFDEF InlineFuncs}inline;{$ENDIF}
+function _IsMetaChar(AChar: REChar): Boolean; {$IFDEF InlineFuncs}inline;{$ENDIF}
 begin
   case AChar of
     'd', 'D',
     's', 'S',
     'w', 'W',
     'v', 'V',
-    'h', 'H':
+    'h', 'H',
+    'R':
       Result := True
     else
       Result := False;
@@ -804,12 +1110,83 @@ end;
 function AlignToInt(const p: Pointer): Pointer; {$IFDEF InlineFuncs}inline;{$ENDIF}
 begin
   {$IFDEF FPC_REQUIRES_PROPER_ALIGNMENT}
-  Result := Align(p, SizeOf(integer));
+  Result := Align(p, SizeOf(Integer));
   {$ELSE}
   Result := p;
   {$ENDIF}
 end;
 
+function StrLScan(P: PRegExprChar; C: REChar; len: PtrInt): PRegExprChar;
+Var
+   count: PtrInt;
+Begin
+  count := 0;
+  { Find first matching character of Ch in Str }
+  while (count < len) do
+  begin
+    if C = P[count] then
+     begin
+       StrLScan := @(P[count]);
+       exit;
+     end;
+    Inc(count);
+  end;
+  { nothing found. }
+  StrLScan := nil;
+end;
+
+function StrLComp(str1,str2 : PRegExprChar; len : PtrInt) : PtrInt;
+var
+  counter: PtrInt;
+  c1, c2: REChar;
+begin
+  if len = 0 then
+  begin
+    StrLComp := 0;
+    exit;
+  end;
+  counter:=0;
+  repeat
+    c1:=str1[counter];
+    c2:=str2[counter];
+    inc(counter);
+  until (c1<>c2) or (counter>=len) or (c1=#0) or (c2=#0);
+  StrLComp:=ord(c1)-ord(c2);
+end;
+
+function StrLPos(str1,str2 : PRegExprChar; len1, len2: PtrInt) : PRegExprChar;
+var
+  p : PRegExprChar;
+begin
+  StrLPos := nil;
+  if (str1 = nil) or (str2 = nil) then
+    exit;
+  len1 := len1 - len2 + 1;
+  p := StrLScan(str1,str2^, len1);
+  while p <> nil do
+  begin
+    if StrLComp(p, str2, len2)=0 then
+    begin
+       StrLPos := p;
+       exit;
+    end;
+    inc(p);
+    p := StrLScan(p, str2^, len1 - (p-str1));
+  end;
+end;
+
+{$IFDEF FastUnicodeData}
+function _UpperCase(Ch: REChar): REChar; {$IFDEF InlineFuncs}inline;{$ENDIF}
+begin
+  Result := CharUpperArray[Ord(Ch)];
+end;
+
+function _LowerCase(Ch: REChar): REChar; {$IFDEF InlineFuncs}inline;{$ENDIF}
+begin
+  Result := CharLowerArray[Ord(Ch)];
+end;
+
+{$ELSE}
 function _UpperCase(Ch: REChar): REChar;
 begin
   Result := Ch;
@@ -822,15 +1199,19 @@ begin
     Exit;
 
   {$IFDEF FPC}
-    {$IFDEF UniCode}
+    {$IFDEF UnicodeRE}
     Result := UnicodeUpperCase(Ch)[1];
     {$ELSE}
     Result := AnsiUpperCase(Ch)[1];
     {$ENDIF}
   {$ELSE}
-    {$IFDEF UniCode}
-    {$IFDEF D2009}
+    {$IFDEF UnicodeRE}
+      {$IFDEF D_XE4}
+    Result := Ch.ToUpper;
+      {$ELSE}
+      {$IFDEF D2009}
     Result := TCharacter.ToUpper(Ch);
+      {$ENDIF}
     {$ENDIF}
     {$ELSE}
     Result := AnsiUpperCase(Ch)[1];
@@ -850,27 +1231,96 @@ begin
     Exit;
 
   {$IFDEF FPC}
-    {$IFDEF UniCode}
+    {$IFDEF UnicodeRE}
     Result := UnicodeLowerCase(Ch)[1];
     {$ELSE}
     Result := AnsiLowerCase(Ch)[1];
     {$ENDIF}
   {$ELSE}
-    {$IFDEF UniCode}
-    {$IFDEF D2009}
+    {$IFDEF UnicodeRE}
+      {$IFDEF D_XE4}
+    Result := Ch.ToLower;
+      {$ELSE}
+      {$IFDEF D2009}
     Result := TCharacter.ToLower(Ch);
+      {$ENDIF}
     {$ENDIF}
     {$ELSE}
     Result := AnsiLowerCase(Ch)[1];
     {$ENDIF}
   {$ENDIF}
 end;
+{$ENDIF}
+
+function InvertCase(const Ch: REChar): REChar; {$IFDEF InlineFuncs}inline;{$ENDIF}
+begin
+  Result := _UpperCase(Ch);
+  if Result = Ch then
+    Result := _LowerCase(Ch);
+end;
+
+function _FindClosingBracket(P, PEnd: PRegExprChar): PRegExprChar;
+var
+  Level: Integer;
+begin
+  Result := nil;
+  Level := 1;
+  repeat
+    if P >= PEnd then Exit;
+    case P^ of
+      EscChar:
+        Inc(P);
+      '(':
+        begin
+          Inc(Level);
+        end;
+      ')':
+        begin
+          Dec(Level);
+          if Level = 0 then
+          begin
+            Result := P;
+            Exit;
+          end;
+        end;
+    end;
+    Inc(P);
+  until False;
+end;
+
+{$IFDEF UNICODEEX}
+procedure IncUnicode(var p: PRegExprChar); {$IFDEF InlineFuncs}inline;{$ENDIF}
+// make additional increment if we are on low-surrogate char
+// no need to check p<fInputEnd, at the end of string we have chr(0)
+var
+  ch: REChar;
+begin
+  Inc(p);
+  ch := p^;
+  if (Ord(ch) >= $DC00) and (Ord(ch) <= $DFFF) then
+    Inc(p);
+end;
+
+procedure IncUnicode2(var p: PRegExprChar; var N: Integer); {$IFDEF InlineFuncs}inline;{$ENDIF}
+var
+  ch: REChar;
+begin
+  Inc(p);
+  Inc(N);
+  ch := p^;
+  if (Ord(ch) >= $DC00) and (Ord(ch) <= $DFFF) then
+  begin
+    Inc(p);
+    Inc(N);
+  end;
+end;
+{$ENDIF}
 
 { ============================================================= }
 { ===================== Global functions ====================== }
 { ============================================================= }
 
-function IsModifiersEqual(const A, B: TRegExprModifiers): boolean;
+function IsModifiersEqual(const A, B: TRegExprModifiers): Boolean;
 begin
   Result :=
     (A.I = B.I) and
@@ -882,19 +1332,27 @@ begin
 end;
 
 function ParseModifiers(const APtr: PRegExprChar;
-  ALen: integer;
-  var AValue: TRegExprModifiers): boolean;
+  ALen: Integer;
+  var AValue: TRegExprModifiers): Boolean;
 // Parse string and set AValue if it's in format 'ismxrg-ismxrg'
 var
-  IsOn: boolean;
-  i: integer;
+  IsOn: Boolean;
+  i: Integer;
 begin
   Result := True;
   IsOn := True;
   for i := 0 to ALen-1 do
     case APtr[i] of
       '-':
-        IsOn := False;
+        if IsOn then
+        begin
+           IsOn := False;
+        end
+        else
+        begin
+          Result := False;
+          Exit;
+        end;
       'I', 'i':
         AValue.I := IsOn;
       'R', 'r':
@@ -908,14 +1366,12 @@ begin
       'X', 'x':
         AValue.X := IsOn;
     else
-      begin
-        Result := False;
-        Exit;
-      end;
+      Result := False;
+      Exit;
     end;
 end;
 
-function ExecRegExpr(const ARegExpr, AInputStr: RegExprString): boolean;
+function ExecRegExpr(const ARegExpr, AInputStr: RegExprString): Boolean;
 var
   r: TRegExpr;
 begin
@@ -946,7 +1402,7 @@ end; { of procedure SplitRegExpr
   -------------------------------------------------------------- }
 
 function ReplaceRegExpr(const ARegExpr, AInputStr, AReplaceStr: RegExprString;
-  AUseSubstitution: boolean= False): RegExprString;
+  AUseSubstitution: Boolean{$IFDEF DefParam} = False{$ENDIF}): RegExprString;
 begin
   with TRegExpr.Create do
     try
@@ -957,7 +1413,7 @@ begin
     end;
 end; { of function ReplaceRegExpr
   -------------------------------------------------------------- }
-
+{$IFDEF OverMeth}
 
 function ReplaceRegExpr(const ARegExpr, AInputStr, AReplaceStr: RegExprString;
   Options: TRegexReplaceOptions): RegExprString; overload;
@@ -973,13 +1429,16 @@ begin
       ModifierX := (rroModifierX in Options);
       // Set this after the above, if the regex contains modifiers, they will be applied.
       Expression := ARegExpr;
-      UseOsLineEndOnReplace := (rroUseOsLineEnd in Options);
+      if rroUseOsLineEnd in Options then
+        ReplaceLineEnd := sLineBreak
+      else
+        ReplaceLineEnd := #10;
       Result := Replace(AInputStr, AReplaceStr, rroUseSubstitution in Options);
     finally
       Free;
     end;
 end;
-
+{$ENDIF}
 
 (*
 const
@@ -988,7 +1447,7 @@ const
   MetaAll = MetaChars_Init + ']}'; // Very similar to MetaChars, but slighly changed.
 *)
 
-function _IsMetaSymbol1(ch: REChar): boolean; {$IFDEF InlineFuncs}inline;{$ENDIF}
+function _IsMetaSymbol1(ch: REChar): Boolean; {$IFDEF InlineFuncs}inline;{$ENDIF}
 begin
   case ch of
     '^', '$', '.', '[', '(', ')', '|', '?', '+', '*', EscChar, '{':
@@ -998,7 +1457,7 @@ begin
   end;
 end;
 
-function _IsMetaSymbol2(ch: REChar): boolean; {$IFDEF InlineFuncs}inline;{$ENDIF}
+function _IsMetaSymbol2(ch: REChar): Boolean; {$IFDEF InlineFuncs}inline;{$ENDIF}
 begin
   case ch of
     '^', '$', '.', '[', '(', ')', '|', '?', '+', '*', EscChar, '{',
@@ -1011,7 +1470,7 @@ end;
 
 function QuoteRegExprMetaChars(const AStr: RegExprString): RegExprString;
 var
-  i, i0, Len: integer;
+  i, i0, Len: Integer;
   ch: REChar;
 begin
   Result := '';
@@ -1032,24 +1491,24 @@ begin
 end; { of function QuoteRegExprMetaChars
   -------------------------------------------------------------- }
 
-function RegExprSubExpressions(const ARegExpr: string; ASubExprs: TStrings;
-  AExtendedSyntax: boolean = False): integer;
+function RegExprSubExpressions(const ARegExpr: RegExprString; ASubExprs: TStrings;
+  AExtendedSyntax: Boolean{$IFDEF DefParam} = False{$ENDIF}): Integer;
 type
-  TStackItemRec = record // ###0.945
-    SubExprIdx: integer;
+  TStackItemRec = record
+    SubExprIdx: Integer;
     StartPos: PtrInt;
   end;
 
-  TStackArray = packed array [0 .. NSUBEXPMAX - 1] of TStackItemRec;
+  TStackArray = packed array [0 .. RegexMaxMaxGroups - 1] of TStackItemRec;
 var
-  Len, SubExprLen: integer;
-  i, i0: integer;
+  Len, SubExprLen: Integer;
+  i, i0: Integer;
   Modif: TRegExprModifiers;
-  Stack: ^TStackArray; // ###0.945
-  StackIdx, StackSz: integer;
+  Stack: ^TStackArray;
+  StackIdx, StackSz: Integer;
 begin
   Result := 0; // no unbalanced brackets found at this very moment
-  Modif:=Default(TRegExprModifiers);
+  FillChar(Modif, SizeOf(Modif), 0);
   ASubExprs.Clear; // I don't think that adding to non empty list
   // can be useful, so I simplified algorithm to work only with empty list
 
@@ -1062,7 +1521,7 @@ begin
   for i := 1 to Len do
     if ARegExpr[i] = '(' then
       Inc(StackSz);
-  // SetLength (Stack, StackSz); //###0.945
+  // SetLength (Stack, StackSz);
   GetMem(Stack, SizeOf(TStackItemRec) * StackSz);
 
   try
@@ -1130,21 +1589,21 @@ begin
             then
               Inc(i);
             while (i <= Len) and (ARegExpr[i] <> ']') do
-              if ARegExpr[i] = EscChar // ###0.942
+              if ARegExpr[i] = EscChar
               then
                 Inc(i, 2) // skip 'escaped' char to prevent stopping at '\]'
               else
                 Inc(i);
-            if (i > Len) or (ARegExpr[i] <> ']') // ###0.942
+            if (i > Len) or (ARegExpr[i] <> ']')
             then
-              Result := -(i0 + 1); // unbalansed '[' //###0.942
+              Result := -(i0 + 1); // unbalanced '['
           end;
         '#':
           if AExtendedSyntax then
           begin
             // skip eXtended comments
             while (i <= Len) and (ARegExpr[i] <> #$d) and (ARegExpr[i] <> #$a)
-            // do not use [#$d, #$a] due to UniCode compatibility
+            // do not use [#$d, #$a] due to Unicode compatibility
               do
               Inc(i);
             while (i + 1 <= Len) and
@@ -1179,71 +1638,99 @@ end; { of function RegExprSubExpressions
 const
   OP_MAGIC = TREOp(216); // programm signature
 
-  // name            opcode    opnd? meaning
-  OP_EEND = TREOp(0); // -    End of program
-  OP_BOL = TREOp(1); // -    Match "" at beginning of line
-  OP_EOL = TREOp(2); // -    Match "" at end of line
-  OP_ANY = TREOp(3); // -    Match any one character
-  OP_ANYOF = TREOp(4); // Str  Match any character in string Str
-  OP_ANYBUT = TREOp(5); // Str  Match any char. not in string Str
-  OP_BRANCH = TREOp(6); // Node Match this alternative, or the next
-  OP_BACK = TREOp(7); // -    Jump backward (Next < 0)
-  OP_EXACTLY = TREOp(8); // Str  Match string Str
-  OP_NOTHING = TREOp(9); // -    Match empty string
-  OP_STAR = TREOp(10); // Node Match this (simple) thing 0 or more times
-  OP_PLUS = TREOp(11); // Node Match this (simple) thing 1 or more times
-  OP_ANYDIGIT = TREOp(12); // -    Match any digit (equiv [0-9])
-  OP_NOTDIGIT = TREOp(13); // -    Match not digit (equiv [0-9])
-  OP_ANYLETTER = TREOp(14); // -    Match any letter from property WordChars
-  OP_NOTLETTER = TREOp(15); // -    Match not letter from property WordChars
-  OP_ANYSPACE = TREOp(16); // -    Match any space char (see property SpaceChars)
-  OP_NOTSPACE = TREOp(17); // -    Match not space char (see property SpaceChars)
+  OP_EEND = TREOp(0); // End of program
+  OP_BOL = TREOp(1); // Empty match at beginning of line
+  OP_EOL = TREOp(2); // Empty match at end of line
+  OP_ANY = TREOp(3); // Match any one character
+  OP_ANYOF = TREOp(4); // Match any character in string
+  OP_ANYBUT = TREOp(5); // Match any character not in string
+  OP_BRANCH = TREOp(6); // Match this alternative, or the next
+  OP_BACK = TREOp(7); // Jump backward (Next < 0)
+  OP_EXACTLY = TREOp(8); // Match string exactly
+  OP_NOTHING = TREOp(9); // Match empty string
+  OP_STAR = TREOp(10); // Match this (simple) thing 0 or more times
+  OP_PLUS = TREOp(11); // Match this (simple) thing 1 or more times
+  OP_ANYDIGIT = TREOp(12); // Match any digit (equiv [0-9])
+  OP_NOTDIGIT = TREOp(13); // Match not digit (equiv [0-9])
+  OP_ANYLETTER = TREOp(14); // Match any 'word' char
+  OP_NOTLETTER = TREOp(15); // Match any 'non-word' char
+  OP_ANYSPACE = TREOp(16); // Match any 'space' char
+  OP_NOTSPACE = TREOp(17); // Match 'not space' char
   OP_BRACES = TREOp(18);
   // Node,Min,Max Match this (simple) thing from Min to Max times.
   // Min and Max are TREBracesArg
-  OP_COMMENT = TREOp(19); // -    Comment ;)
-  OP_EXACTLYCI = TREOp(20); // Str  Match string Str case insensitive
-  OP_ANYOFCI = TREOp(21);
-  // Str  Match any character in string Str, case insensitive
-  OP_ANYBUTCI = TREOp(22);
-  // Str  Match any char. not in string Str, case insensitive
-  OP_LOOPENTRY = TREOp(23); // Node Start of loop (Node - LOOP for this loop)
-  OP_LOOP = TREOp(24); // Node,Min,Max,LoopEntryJmp - back jump for LOOPENTRY.
+  OP_COMMENT = TREOp(19); // Comment
+  OP_EXACTLY_CI = TREOp(20); // Match string, case insensitive
+  OP_ANYOF_CI = TREOp(21); // Match any character in string, case insensitive
+  OP_ANYBUT_CI = TREOp(22); // Match any char not in string, case insensitive
+  OP_LOOPENTRY = TREOp(23); // Start of loop (Node - LOOP for this loop)
+  OP_LOOP = TREOp(24); // Back jump for LOOPENTRY
+
   // Min and Max are TREBracesArg
   // Node - next node in sequence,
   // LoopEntryJmp - associated LOOPENTRY node addr
-  OP_BSUBEXP = TREOp(28);
-  // Idx  Match previously matched subexpression #Idx (stored as REChar) //###0.936
-  OP_BSUBEXPCI = TREOp(29); // Idx  -"- in case-insensitive mode
-
-  // Non-Greedy Style Ops //###0.940
-  OP_STARNG = TREOp(30); // Same as OP_START but in non-greedy mode
-  OP_PLUSNG = TREOp(31); // Same as OP_PLUS but in non-greedy mode
-  OP_BRACESNG = TREOp(32); // Same as OP_BRACES but in non-greedy mode
-  OP_LOOPNG = TREOp(33); // Same as OP_LOOP but in non-greedy mode
-
+  OP_EOL2 = TReOp(25); // like OP_EOL, but also matches before final line-break
+  OP_CONTINUE_POS = TReOp(26); // \G, where offset is from last match end or from Exec(AOffset)
+  OP_ANYLINEBREAK = TReOp(27); // \R
+  OP_BSUBEXP = TREOp(28); // Match previously matched subexpression #Idx (stored as REChar)
+  OP_BSUBEXP_CI = TREOp(29); // -"- in case-insensitive mode
+  
+  // Non-greedy ops
+  OP_STAR_NG = TREOp(30); // Same as OP_START but in non-greedy mode
+  OP_PLUS_NG = TREOp(31); // Same as OP_PLUS but in non-greedy mode
+  OP_BRACES_NG = TREOp(32); // Same as OP_BRACES but in non-greedy mode
+  OP_LOOP_NG = TREOp(33); // Same as OP_LOOP but in non-greedy mode
+  
   // Multiline mode \m
-  OP_BOLML = TREOp(34); // -    Match "" at beginning of line
-  OP_EOLML = TREOp(35); // -    Match "" at end of line
-  OP_ANYML = TREOp(36); // -    Match any one character
+  OP_BOL_ML = TREOp(34); // Match "" at beginning of line
+  OP_EOL_ML = TREOp(35); // Match "" at end of line
+  OP_ANY_ML = TREOp(36); // Match any one character
 
   // Word boundary
-  OP_BOUND = TREOp(37); // Match "" between words //###0.943
-  OP_NOTBOUND = TREOp(38); // Match "" not between words //###0.943
+  OP_BOUND = TREOp(37); // Match "" between word char and non-word char
+  OP_NOTBOUND = TREOp(38); // Opposite to OP_BOUND
 
   OP_ANYHORZSEP = TREOp(39); // Any horizontal whitespace \h
   OP_NOTHORZSEP = TREOp(40); // Not horizontal whitespace \H
   OP_ANYVERTSEP = TREOp(41); // Any vertical whitespace \v
   OP_NOTVERTSEP = TREOp(42); // Not vertical whitespace \V
 
-  // !!! Change OP_OPEN value if you add new opcodes !!!
+  OP_ANYCATEGORY = TREOp(43); // \p{L}
+  OP_NOTCATEGORY = TREOp(44); // \P{L}
 
-  OP_OPEN = TREOp(43); // -    Mark this point in input as start of \n
-  // OP_OPEN + 1 is \1, etc.
-  OP_CLOSE = TREOp(Ord(OP_OPEN) + NSUBEXP);
-  // -    Analogous to OP_OPEN.
+  // Possessive quantifiers
+  OP_STAR_POSS = TReOp(45);
+  OP_PLUS_POSS = TReOp(46);
+  OP_BRACES_POSS = TReOp(47);
 
-  // !!! Don't add new OpCodes after CLOSE !!!
+  OP_RECUR = TReOp(48);
+
+  OP_OPEN = TREOp(50); // Opening of group
+  OP_CLOSE = TREOp(51); // Closing of group
+  OP_OPEN_ATOMIC = TREOp(52); // Opening of group
+  OP_CLOSE_ATOMIC = TREOp(53); // Closing of group
+
+  OP_LOOKAHEAD = TREOp(55);
+  OP_LOOKAHEAD_NEG = TREOp(56);
+  OP_LOOKAHEAD_END = TREOp(57);
+  OP_LOOKBEHIND = TREOp(58);
+  OP_LOOKBEHIND_NEG = TREOp(59);
+  OP_LOOKBEHIND_END = TREOp(60);
+  OP_LOOKAROUND_OPTIONAL = TREOp(61);
+
+  OP_SUBCALL = TREOp(65); // Call of subroutine; OP_SUBCALL+i is for group i
+  OP_LOOP_POSS = TREOp(66); // Same as OP_LOOP but in non-greedy mode
+
+  // Guarded branch
+  // If a branch is know to begin with a specific letter (starts with OP_EXACTLY[_CI])
+  // then that letter can be tested before recursively calling MatchPrim. (guarded from non-match entering)
+  OP_GBRANCH = TREOp(67);
+  OP_GBRANCH_EX = TREOp(68);
+  OP_GBRANCH_EX_CI = TREOp(69);
+
+  OP_RESET_MATCHPOS = TReOp(70);
+
+  OP_NONE = High(TREOp);
 
   // We work with p-code through pointers, compatible with PRegExprChar.
   // Note: all code components (TRENextOff, TREOp, TREBracesArg, etc)
@@ -1282,12 +1769,13 @@ const
 const
   reeOk = 0;
   reeCompNullArgument = 100;
+  reeUnknownMetaSymbol = 101;
   reeCompParseRegTooManyBrackets = 102;
   reeCompParseRegUnmatchedBrackets = 103;
   reeCompParseRegUnmatchedBrackets2 = 104;
   reeCompParseRegJunkOnEnd = 105;
-  reePlusStarOperandCouldBeEmpty = 106;
-  reeNestedSQP = 107;
+  reeNotQuantifiable = 106;
+  reeNestedQuantif = 107;
   reeBadHexDigit = 108;
   reeInvalidRange = 109;
   reeParseAtomTrailingBackSlash = 110;
@@ -1295,11 +1783,12 @@ const
   reeHexCodeAfterBSlashXTooBig = 112;
   reeUnmatchedSqBrackets = 113;
   reeInternalUrp = 114;
-  reeQPSBFollowsNothing = 115;
+  reeQuantifFollowsNothing = 115;
   reeTrailingBackSlash = 116;
   reeNoLetterAfterBSlashC = 117;
   reeMetaCharAfterMinusInRange = 118;
   reeRarseAtomInternalDisaster = 119;
+  reeIncorrectSpecialBrackets = 120;
   reeIncorrectBraces = 121;
   reeBRACESArgTooBig = 122;
   reeUnknownOpcodeInFillFirst = 123;
@@ -1308,28 +1797,41 @@ const
   reeComplexBracesNotImplemented = 126;
   reeUnrecognizedModifier = 127;
   reeBadLinePairedSeparator = 128;
-  // Runtime errors must be >= 1000
+  reeBadUnicodeCategory = 129;
+  reeTooSmallCheckersArray = 130;
+  reeBadRecursion = 132;
+  reeBadSubCall = 133;
+  reeNamedGroupBad = 140;
+  reeNamedGroupBadName = 141;
+  reeNamedGroupBadRef = 142;
+  reeNamedGroupDupName = 143;
+  reeLookaheadBad = 150;
+  reeLookbehindBad = 152;
+  reeLookaroundNotSafe = 153;
+  reeBadReference = 154;
+  // Runtime errors must be >= reeFirstRuntimeCode
+  reeFirstRuntimeCode = 1000;
   reeRegRepeatCalledInappropriately = 1000;
   reeMatchPrimMemoryCorruption = 1001;
-  reeMatchPrimCorruptedPointers = 1002;
   reeNoExpression = 1003;
   reeCorruptedProgram = 1004;
-  reeNoInputStringSpecified = 1005;
   reeOffsetMustBePositive = 1006;
   reeExecNextWithoutExec = 1007;
   reeBadOpcodeInCharClass = 1008;
   reeDumpCorruptedOpcode = 1011;
-  reeModifierUnsupported = 1013;
   reeLoopStackExceeded = 1014;
   reeLoopWithoutEntry = 1015;
+  reeUnknown = 1016;
 
-function TRegExpr.ErrorMsg(AErrorID: integer): RegExprString;
+function TRegExpr.ErrorMsg(AErrorID: Integer): RegExprString;
 begin
   case AErrorID of
     reeOk:
       Result := 'No errors';
     reeCompNullArgument:
       Result := 'TRegExpr compile: null argument';
+    reeUnknownMetaSymbol:
+      Result := 'TRegExpr compile: unknown meta-character: \' + fLastErrorSymbol;
     reeCompParseRegTooManyBrackets:
       Result := 'TRegExpr compile: ParseReg: too many ()';
     reeCompParseRegUnmatchedBrackets:
@@ -1338,10 +1840,10 @@ begin
       Result := 'TRegExpr compile: ParseReg: unmatched ()';
     reeCompParseRegJunkOnEnd:
       Result := 'TRegExpr compile: ParseReg: junk at end';
-    reePlusStarOperandCouldBeEmpty:
-      Result := 'TRegExpr compile: *+ operand could be empty';
-    reeNestedSQP:
-      Result := 'TRegExpr compile: nested *?+';
+    reeNotQuantifiable:
+      Result := 'TRegExpr compile: Token before *+ operand is not quantifiable';
+    reeNestedQuantif:
+      Result := 'TRegExpr compile: nested quantifier *?+';
     reeBadHexDigit:
       Result := 'TRegExpr compile: bad hex digit';
     reeInvalidRange:
@@ -1360,12 +1862,14 @@ begin
       Result := 'TRegExpr compile: unmatched []';
     reeInternalUrp:
       Result := 'TRegExpr compile: internal fail on char "|", ")"';
-    reeQPSBFollowsNothing:
-      Result := 'TRegExpr compile: ?+*{ follows nothing';
+    reeQuantifFollowsNothing:
+      Result := 'TRegExpr compile: quantifier ?+*{ follows nothing';
     reeTrailingBackSlash:
       Result := 'TRegExpr compile: trailing \';
     reeRarseAtomInternalDisaster:
       Result := 'TRegExpr compile: RarseAtom internal disaster';
+    reeIncorrectSpecialBrackets:
+      Result := 'TRegExpr compile: incorrect expression in (?...) brackets';
     reeIncorrectBraces:
       Result := 'TRegExpr compile: incorrect {} braces';
     reeBRACESArgTooBig:
@@ -1379,22 +1883,42 @@ begin
     reeComplexBracesNotImplemented:
       Result := 'TRegExpr compile: if you use braces {} and non-greedy ops *?, +?, ?? for complex cases, enable {$DEFINE ComplexBraces}';
     reeUnrecognizedModifier:
-      Result := 'TRegExpr compile: unrecognized modifier';
+      Result := 'TRegExpr compile: incorrect modifier';
     reeBadLinePairedSeparator:
       Result := 'TRegExpr compile: LinePairedSeparator must countain two different chars or be empty';
+    reeBadUnicodeCategory:
+      Result := 'TRegExpr compile: invalid category after \p or \P';
+    reeTooSmallCheckersArray:
+      Result := 'TRegExpr compile: too small CharCheckers array';
+    reeBadRecursion:
+      Result := 'TRegExpr compile: bad recursion (?R)';
+    reeBadSubCall:
+      Result := 'TRegExpr compile: bad subroutine call';
+    reeNamedGroupBad:
+      Result := 'TRegExpr compile: bad named group';
+    reeNamedGroupBadName:
+      Result := 'TRegExpr compile: bad identifier in named group';
+    reeNamedGroupBadRef:
+      Result := 'TRegExpr compile: bad back-reference to named group';
+    reeNamedGroupDupName:
+      Result := 'TRegExpr compile: named group defined more than once';
+    reeLookaheadBad:
+      Result := 'TRegExpr compile: bad lookahead';
+    reeLookbehindBad:
+      Result := 'TRegExpr compile: bad lookbehind';
+    reeLookaroundNotSafe:
+      Result := 'TRegExpr compile: lookbehind brackets with variable length do not support captures';
+    reeBadReference:
+      Result := 'TRegExpr compile: invalid syntax for reference to capture group';
 
     reeRegRepeatCalledInappropriately:
       Result := 'TRegExpr exec: RegRepeat called inappropriately';
     reeMatchPrimMemoryCorruption:
       Result := 'TRegExpr exec: MatchPrim memory corruption';
-    reeMatchPrimCorruptedPointers:
-      Result := 'TRegExpr exec: MatchPrim corrupted pointers';
     reeNoExpression:
       Result := 'TRegExpr exec: empty expression';
     reeCorruptedProgram:
       Result := 'TRegExpr exec: corrupted opcode (no magic byte)';
-    reeNoInputStringSpecified:
-      Result := 'TRegExpr exec: empty input string';
     reeOffsetMustBePositive:
       Result := 'TRegExpr exec: offset must be >0';
     reeExecNextWithoutExec:
@@ -1407,13 +1931,15 @@ begin
       Result := 'TRegExpr exec: loop stack exceeded';
     reeLoopWithoutEntry:
       Result := 'TRegExpr exec: loop without loop entry';
+    reeUnknown:
+      Result := 'TRegExpr exec: unknow error';
   else
     Result := 'Unknown error';
   end;
 end; { of procedure TRegExpr.Error
   -------------------------------------------------------------- }
 
-function TRegExpr.LastError: integer;
+function TRegExpr.LastError: Integer;
 begin
   Result := fLastError;
   fLastError := reeOk;
@@ -1424,12 +1950,12 @@ end; { of function TRegExpr.LastError
 { ===================== Common section ======================== }
 { ============================================================= }
 
-class function TRegExpr.VersionMajor: integer;
+class function TRegExpr.VersionMajor: Integer;
 begin
   Result := REVersionMajor;
 end;
 
-class function TRegExpr.VersionMinor: integer;
+class function TRegExpr.VersionMinor: Integer;
 begin
   Result := REVersionMinor;
 end;
@@ -1440,47 +1966,85 @@ begin
   programm := nil;
   fExpression := '';
   fInputString := '';
-  FEmptyInputRaisesError := False;
 
-  regexpBegin := nil;
-  regexpIsCompiled := False;
+  FillChar(fModifiers, SizeOf(fModifiers), 0);
+  fModifiers.I := RegExprModifierI;
+  fModifiers.R := RegExprModifierR;
+  fModifiers.S := RegExprModifierS;
+  fModifiers.G := RegExprModifierG;
+  fModifiers.M := RegExprModifierM;
+  fModifiers.X := RegExprModifierX;
 
-  FillChar(fModifiers, SIzeOf(fModifiers), 0);
-  ModifierI := RegExprModifierI;
-  ModifierR := RegExprModifierR;
-  ModifierS := RegExprModifierS;
-  ModifierG := RegExprModifierG;
-  ModifierM := RegExprModifierM;
-  ModifierX := RegExprModifierX;
-
-  SpaceChars := RegExprSpaceChars; // ###0.927
-  WordChars := RegExprWordChars; // ###0.929
-  fInvertCase := RegExprInvertCaseFunction; // ###0.927
-
-  fLineSeparators := RegExprLineSeparators; // ###0.941
-  LinePairedSeparator := RegExprLinePairedSeparator; // ###0.941
-
-  FUseOsLineEndOnReplace := True;
-  FReplaceLineEnd := sLineBreak;
-
-  {$IFDEF UnicodeWordDetection}
-  FUseUnicodeWordDetection := True;
+  {$IFDEF UseSpaceChars}
+  SpaceChars := RegExprSpaceChars;
+  {$ENDIF}
+  {$IFDEF UseWordChars}
+  WordChars := RegExprWordChars;
   {$ENDIF}
 
-  fSlowChecksSizeMax := 2000;
+  {$IFDEF UseLineSep}
+  fLineSeparators := RegExprLineSeparators;
+  {$ENDIF}
 
+  fUsePairedBreak := RegExprUsePairedBreak;
+  fReplaceLineEnd := RegExprReplaceLineBreak;
+
+  fSlowChecksSizeMax := 2000;
+  FAllowUnsafeLookBehind := False;
+  fRaiseForRuntimeError := True;
+
+  {$IFDEF UseLineSep}
   InitLineSepArray;
+  {$ENDIF}
+
   InitCharCheckers;
+
+  {$IFDEF Compat}
+  fInvertCase := OldInvertCase;
+  {$ENDIF}
 end; { of constructor TRegExpr.Create
   -------------------------------------------------------------- }
 
+{ TRegExprGroupNameList }
 
+function TRegExprGroupNameList.MatchIndexFromName(const AName: RegExprString
+  ): Integer;
+var
+  i: Integer;
+begin
+  for i := 0 to NameCount - 1 do
+    if Names[i].Name = AName then
+    begin
+      Result := Names[i].Index;
+      Exit;
+    end;
+  Result := -1;
+end;
+
+procedure TRegExprGroupNameList.Clear;
+begin
+  NameCount := 0;
+  if Length(Names) > RegexGroupCountIncrement then
+    SetLength(Names, RegexGroupCountIncrement);
+end;
+
+procedure TRegExprGroupNameList.Add(const AName: RegExprString; AnIndex: Integer
+  );
+begin
+  if NameCount >= Length(Names) then
+    SetLength(Names, Length(Names) + 1 + RegexGroupCountIncrement);
+  Names[NameCount].Name := AName;
+  Names[NameCount].Index := AnIndex;
+  inc(NameCount);
+end;
+
+{$IFDEF OverMeth}
 constructor TRegExpr.Create(const AExpression: RegExprString);
 begin
   Create;
   Expression := AExpression;
 end;
-
+{$ENDIF}
 
 destructor TRegExpr.Destroy;
 begin
@@ -1489,93 +2053,86 @@ begin
     FreeMem(programm);
     programm := nil;
   end;
-end; { of destructor TRegExpr.Destroy
-  -------------------------------------------------------------- }
-
-class function TRegExpr.InvertCaseFunction(const Ch: REChar): REChar;
-begin
-  Result := Ch;
-  if (Ch >= 'a') and (Ch <= 'z') then
-  begin
-    Dec(Result, 32);
-    Exit;
-  end;
-  if (Ch >= 'A') and (Ch <= 'Z') then
-  begin
-    Inc(Result, 32);
-    Exit;
-  end;
-  if Ord(Ch) < 128 then
-    Exit;
-
-  Result := _UpperCase(Ch);
-  if Result = Ch then
-    Result := _LowerCase(Ch);
-  Result := _UpperCase(Ch);
-  if Result = Ch then
-    Result := _LowerCase(Ch);
-end; { of function TRegExpr.InvertCaseFunction
-  -------------------------------------------------------------- }
+end;
 
 procedure TRegExpr.SetExpression(const AStr: RegExprString);
 begin
-  if (AStr <> fExpression) or not regexpIsCompiled then
+  if (AStr <> fExpression) or not IsCompiled then
   begin
-    regexpIsCompiled := False;
     fExpression := AStr;
-    UniqueString(fExpression);
+    //UniqueString(fExpression);
     fRegexStart := PRegExprChar(fExpression);
     fRegexEnd := fRegexStart + Length(fExpression);
-    InvalidateProgramm; // ###0.941
+    InvalidateProgramm;
   end;
-end; { of procedure TRegExpr.SetExpression
-  -------------------------------------------------------------- }
+end;
 
-function TRegExpr.GetSubExprCount: integer;
+function TRegExpr.GetSubExprCount: Integer;
 begin
+  Result := -1;
+  if Length(GrpIndexes) = 0 then
+    Exit;
   // if nothing found, we must return -1 per TRegExpr docs
-  if startp[0] = nil then
-    Result := -1
-  else
+  if (GrpBounds[0].GrpStart[0] <> nil) then
     Result := GrpCount;
 end;
 
-function TRegExpr.GetMatchPos(Idx: integer): PtrInt;
+function TRegExpr.GetMatchPos(Idx: Integer): PtrInt;
 begin
+  Result := -1;
+  if Length(GrpIndexes) = 0 then
+    Exit;
+  if (Idx < 0) or (Idx >= Length(GrpIndexes)) then
+    Exit;
   Idx := GrpIndexes[Idx];
-  if (Idx >= 0) and (startp[Idx] <> nil) then
-    Result := startp[Idx] - fInputStart + 1
-  else
-    Result := -1;
-end; { of function TRegExpr.GetMatchPos
-  -------------------------------------------------------------- }
+  if (Idx >= 0) and (GrpBounds[0].GrpStart[Idx] <> nil) then
+    Result := GrpBounds[0].GrpStart[Idx] - fInputStart + 1;
+end;
 
-function TRegExpr.GetMatchLen(Idx: integer): PtrInt;
+function TRegExpr.GetMatchLen(Idx: Integer): PtrInt;
 begin
+  Result := -1;
+  if Length(GrpIndexes) = 0 then
+    Exit;
+  if (Idx < 0) or (Idx >= Length(GrpIndexes)) then
+    Exit;
   Idx := GrpIndexes[Idx];
-  if (Idx >= 0) and (startp[Idx] <> nil) then
-    Result := endp[Idx] - startp[Idx]
-  else
-    Result := -1;
-end; { of function TRegExpr.GetMatchLen
-  -------------------------------------------------------------- }
+  if (Idx >= 0) and (GrpBounds[0].GrpStart[Idx] <> nil) then
+    Result := GrpBounds[0].GrpEnd[Idx] - GrpBounds[0].GrpStart[Idx];
+end;
 
-function TRegExpr.GetMatch(Idx: integer): RegExprString;
+function TRegExpr.GetMatch(Idx: Integer): RegExprString;
 begin
   Result := '';
+  if Length(GrpIndexes) = 0 then
+    Exit;
+  if (Idx < 0) or (Idx >= Length(GrpIndexes)) then
+    Exit;
   Idx := GrpIndexes[Idx];
-  if (Idx >= 0) and (endp[Idx] > startp[Idx]) then
-    SetString(Result, startp[Idx], endp[Idx] - startp[Idx]);
-  {
-  // then Result := copy (fInputString, MatchPos [Idx], MatchLen [Idx]) //###0.929
+  if (Idx >= 0) and (GrpBounds[0].GrpStart[Idx] <> nil) and
+     (GrpBounds[0].GrpEnd[Idx] > GrpBounds[0].GrpStart[Idx])
   then
-  begin
-    SetLength(Result, endp[Idx] - startp[Idx]);
-    System.Move(startp[Idx]^, Result[1], Length(Result) * SizeOf(REChar));
-  end;
-  }
-end; { of function TRegExpr.GetMatch
-  -------------------------------------------------------------- }
+    SetString(Result, GrpBounds[0].GrpStart[Idx], GrpBounds[0].GrpEnd[Idx] - GrpBounds[0].GrpStart[Idx]);
+end;
+
+function TRegExpr.MatchIndexFromName(const AName: RegExprString): Integer;
+begin
+  Result := GrpNames.MatchIndexFromName(AName);
+end;
+
+function TRegExpr.MatchFromName(const AName: RegExprString): RegExprString;
+var
+  Idx: Integer;
+begin
+  Result := '';
+  if Length(GrpIndexes) = 0 then
+    Exit;
+  Idx := GrpNames.MatchIndexFromName(AName);
+  if Idx >= 0 then
+    Result := GetMatch(Idx)
+  else
+    Result := '';
+end;
 
 function TRegExpr.GetModifierStr: RegExprString;
 begin
@@ -1612,7 +2169,7 @@ begin
 end; { of function TRegExpr.GetModifierStr
   -------------------------------------------------------------- }
 
-procedure TRegExpr.SetModifierG(AValue: boolean);
+procedure TRegExpr.SetModifierG(AValue: Boolean);
 begin
   if fModifiers.G <> AValue then
   begin
@@ -1621,7 +2178,7 @@ begin
   end;
 end;
 
-procedure TRegExpr.SetModifierI(AValue: boolean);
+procedure TRegExpr.SetModifierI(AValue: Boolean);
 begin
   if fModifiers.I <> AValue then
   begin
@@ -1630,7 +2187,7 @@ begin
   end;
 end;
 
-procedure TRegExpr.SetModifierM(AValue: boolean);
+procedure TRegExpr.SetModifierM(AValue: Boolean);
 begin
   if fModifiers.M <> AValue then
   begin
@@ -1639,7 +2196,7 @@ begin
   end;
 end;
 
-procedure TRegExpr.SetModifierR(AValue: boolean);
+procedure TRegExpr.SetModifierR(AValue: Boolean);
 begin
   if fModifiers.R <> AValue then
   begin
@@ -1648,7 +2205,7 @@ begin
   end;
 end;
 
-procedure TRegExpr.SetModifierS(AValue: boolean);
+procedure TRegExpr.SetModifierS(AValue: Boolean);
 begin
   if fModifiers.S <> AValue then
   begin
@@ -1657,7 +2214,7 @@ begin
   end;
 end;
 
-procedure TRegExpr.SetModifierX(AValue: boolean);
+procedure TRegExpr.SetModifierX(AValue: Boolean);
 begin
   if fModifiers.X <> AValue then
   begin
@@ -1671,56 +2228,202 @@ begin
   if ParseModifiers(PRegExprChar(AStr), Length(AStr), fModifiers) then
     InvalidateProgramm
   else
-    Error(reeModifierUnsupported);
+    Error(reeUnrecognizedModifier);
 end;
 
 { ============================================================= }
 { ==================== Compiler section ======================= }
 { ============================================================= }
 
-{$IFDEF UnicodeWordDetection}
-  {$IFDEF FPC}
-  function IsUnicodeWordChar(AChar: WideChar): boolean; inline;
-  var
-    NType: byte;
-  begin
-    if Ord(AChar) >= LOW_SURROGATE_BEGIN then
-      Exit(False);
-    NType := GetProps(Ord(AChar))^.Category;
-    Result := (NType <= UGC_OtherNumber);
+{$IFDEF FastUnicodeData}
+function TRegExpr.IsWordChar(AChar: REChar): Boolean;
+begin
+  // bit 7 in value: is word char
+  Result := CharCategoryArray[Ord(AChar)] and 128 <> 0;
+end;
+
+(*
+  // Unicode General Category
+  UGC_UppercaseLetter         = 0; Lu
+  UGC_LowercaseLetter         = 1; Ll
+  UGC_TitlecaseLetter         = 2; Lt
+  UGC_ModifierLetter          = 3; Lm
+  UGC_OtherLetter             = 4; Lo
+
+  UGC_NonSpacingMark          = 5; Mn
+  UGC_CombiningMark           = 6; Mc
+  UGC_EnclosingMark           = 7; Me
+
+  UGC_DecimalNumber           = 8; Nd
+  UGC_LetterNumber            = 9; Nl
+  UGC_OtherNumber             = 10; No
+
+  UGC_ConnectPunctuation      = 11; Pc
+  UGC_DashPunctuation         = 12; Pd
+  UGC_OpenPunctuation         = 13; Ps
+  UGC_ClosePunctuation        = 14; Pe
+  UGC_InitialPunctuation      = 15; Pi
+  UGC_FinalPunctuation        = 16; Pf
+  UGC_OtherPunctuation        = 17; Po
+
+  UGC_MathSymbol              = 18; Sm
+  UGC_CurrencySymbol          = 19; Sc
+  UGC_ModifierSymbol          = 20; Sk
+  UGC_OtherSymbol             = 21; So
+
+  UGC_SpaceSeparator          = 22; Zs
+  UGC_LineSeparator           = 23; Zl
+  UGC_ParagraphSeparator      = 24; Zp
+
+  UGC_Control                 = 25; Cc
+  UGC_Format                  = 26; Cf
+  UGC_Surrogate               = 27; Cs
+  UGC_PrivateUse              = 28; Co
+  UGC_Unassigned              = 29; Cn
+*)
+
+const
+  CategoryNames: array[0..29] of array[0..1] of REChar = (
+    ('L', 'u'),
+    ('L', 'l'),
+    ('L', 't'),
+    ('L', 'm'),
+    ('L', 'o'),
+    ('M', 'n'),
+    ('M', 'c'),
+    ('M', 'e'),
+    ('N', 'd'),
+    ('N', 'l'),
+    ('N', 'o'),
+    ('P', 'c'),
+    ('P', 'd'),
+    ('P', 's'),
+    ('P', 'e'),
+    ('P', 'i'),
+    ('P', 'f'),
+    ('P', 'o'),
+    ('S', 'm'),
+    ('S', 'c'),
+    ('S', 'k'),
+    ('S', 'o'),
+    ('Z', 's'),
+    ('Z', 'l'),
+    ('Z', 'p'),
+    ('C', 'c'),
+    ('C', 'f'),
+    ('C', 's'),
+    ('C', 'o'),
+    ('C', 'n')
+    );
+
+function IsCategoryFirstChar(AChar: REChar): Boolean; {$IFDEF InlineFuncs}inline;{$ENDIF}
+begin
+  case AChar of
+    'L', 'M', 'N', 'P', 'S', 'C', 'Z':
+      Result := True;
+    else
+      Result := False;
   end;
-  {$ELSE}
-  function IsUnicodeWordChar(AChar: WideChar): boolean; inline;
+end;
+
+function IsCategoryChars(AChar, AChar2: REChar): Boolean;
+var
+  i: Integer;
+begin
+  for i := Low(CategoryNames) to High(CategoryNames) do
+    if (AChar = CategoryNames[i][0]) then
+      if (AChar2 = CategoryNames[i][1]) then
+      begin
+        Result := True;
+        Exit
+      end;
+  Result := False;
+end;
+
+function CheckCharCategory(AChar: REChar; Ch0, Ch1: REChar): Boolean;
+
+// AChar: check this char against opcode
+// Ch0, Ch1: opcode operands after OP_*CATEGORY
+var
+  N: Byte;
+  Name0, Name1: REChar;
+begin
+  Result := False;
+  // bits 0..6 are category
+  N := CharCategoryArray[Ord(AChar)] and 127;
+  if N <= High(CategoryNames) then
   begin
-    Result := System.Character.IsLetterOrDigit(AChar);
+    Name0 := CategoryNames[N][0];
+    Name1 := CategoryNames[N][1];
+    if Ch0 <> Name0 then Exit;
+    if Ch1 <> #0 then
+      if Ch1 <> Name1 then Exit;
+    Result := True;
+  end;
+end;
+
+function MatchOneCharCategory(opnd, scan: PRegExprChar): Boolean; {$IFDEF InlineFuncs}inline;{$ENDIF}
+// opnd: points to opcode operands after OP_*CATEGORY
+// scan: points into InputString
+begin
+  Result := CheckCharCategory(unaligned(scan^), unaligned(opnd^), unaligned((opnd + 1)^));
+end;
+
+{$ELSE}
+function TRegExpr.IsWordChar(AChar: REChar): Boolean;
+begin
+  {$IFDEF UseWordChars}
+  Result := Pos(AChar, fWordChars) > 0;
+  {$ELSE}
+  case AChar of
+    'a' .. 'z',
+    'A' .. 'Z',
+    '0' .. '9', '_':
+      Result := True
+    else
+      Result := False;
   end;
   {$ENDIF}
+end;
 {$ENDIF}
 
-function TRegExpr.IsWordChar(AChar: REChar): boolean;
+function TRegExpr.IsSpaceChar(AChar: REChar): Boolean;
 begin
-  Result := Pos(AChar, fWordChars) > 0;
-  {$IFDEF UnicodeWordDetection}
-  if not Result and (Ord(AChar) >= 128) and UseUnicodeWordDetection then
-    Result := IsUnicodeWordChar(AChar);
-  {$ENDIF}
-end;
-
-function TRegExpr.IsSpaceChar(AChar: REChar): boolean;
-begin
+  {$IFDEF UseSpaceChars}
   Result := Pos(AChar, fSpaceChars) > 0;
-end;
-
-function TRegExpr.IsCustomLineSeparator(AChar: REChar): boolean;
-begin
-  {$IFDEF UniCode}
-  Result := Pos(AChar, fLineSeparators) > 0;
   {$ELSE}
-  Result := fLineSepArray[byte(AChar)];
+  case AChar of
+    ' ', #$9, #$A, #$D, #$C:
+      Result := True
+    else
+      Result := False;
+  end;
   {$ENDIF}
 end;
 
-function IsDigitChar(AChar: REChar): boolean; inline;
+function TRegExpr.IsCustomLineSeparator(AChar: REChar): Boolean;
+begin
+  {$IFDEF UseLineSep}
+    {$IFDEF UnicodeRE}
+    Result := Pos(AChar, fLineSeparators) > 0;
+    {$ELSE}
+    Result := fLineSepArray[Byte(AChar)];
+    {$ENDIF}
+  {$ELSE}
+  case AChar of
+    #$d, #$a,
+    {$IFDEF UnicodeRE}
+    #$85, #$2028, #$2029,
+    {$ENDIF}
+    #$b, #$c:
+      Result := True;
+    else
+      Result := False;
+  end;
+  {$ENDIF}
+end;
+
+function IsDigitChar(AChar: REChar): Boolean; {$IFDEF InlineFuncs}inline;{$ENDIF}
 begin
   case AChar of
     '0' .. '9':
@@ -1730,13 +2433,13 @@ begin
   end;
 end;
 
-function IsHorzSeparator(AChar: REChar): boolean; inline;
+function IsHorzSeparator(AChar: REChar): Boolean; {$IFDEF InlineFuncs}inline;{$ENDIF}
 begin
   // Tab and Unicode categoty "Space Separator": https://www.compart.com/en/unicode/category/Zs
   case AChar of
     #9, #$20, #$A0:
       Result := True;
-    {$IFDEF UniCode}
+    {$IFDEF UnicodeRE}
     #$1680, #$2000 .. #$200A, #$202F, #$205F, #$3000:
       Result := True;
     {$ENDIF}
@@ -1745,12 +2448,12 @@ begin
   end;
 end;
 
-function IsLineSeparator(AChar: REChar): boolean; inline;
+function IsVertLineSeparator(AChar: REChar): Boolean; {$IFDEF InlineFuncs}inline;{$ENDIF}
 begin
   case AChar of
     #$d, #$a, #$b, #$c:
       Result := True;
-    {$IFDEF UniCode}
+    {$IFDEF UnicodeRE}
     #$2028, #$2029, #$85:
       Result := True;
     {$ENDIF}
@@ -1777,43 +2480,43 @@ begin
     Exit;
   end;
 
-  CompileRegExpr(PRegExprChar(fExpression));
+  CompileRegExpr(fRegexStart);
 end; { of procedure TRegExpr.Compile
   -------------------------------------------------------------- }
 
+{$IFDEF UseLineSep}
 procedure TRegExpr.InitLineSepArray;
-{$IFNDEF UniCode}
+{$IFNDEF UnicodeRE}
 var
-  i: integer;
+  i: Integer;
 {$ENDIF}
 begin
-  {$IFNDEF UniCode}
+  {$IFNDEF UnicodeRE}
   FillChar(fLineSepArray, SizeOf(fLineSepArray), 0);
   for i := 1 to Length(fLineSeparators) do
-    fLineSepArray[byte(fLineSeparators[i])] := True;
+    fLineSepArray[Byte(fLineSeparators[i])] := True;
   {$ENDIF}
 end;
+{$ENDIF}
 
-function TRegExpr.IsProgrammOk: boolean;
+function TRegExpr.IsProgrammOk: Boolean;
 begin
   Result := False;
 
   // check modifiers
-  if not IsModifiersEqual(fModifiers, fProgModifiers) // ###0.941
-  then
+  if not IsModifiersEqual(fModifiers, fProgModifiers) then
     InvalidateProgramm;
 
-  // [Re]compile if needed
+  // compile if needed
   if programm = nil then
   begin
-    Compile; // ###0.941
-    // Check [re]compiled programm
+    Compile;
+    // Check compiled programm
     if programm = nil then
-      Exit; // error was set/raised by Compile (was reeExecAfterCompErr)
+      Exit;
   end;
 
-  if programm[0] <> OP_MAGIC // Program corrupted.
-  then
+  if programm[0] <> OP_MAGIC then
     Error(reeCorruptedProgram)
   else
     Result := True;
@@ -1824,30 +2527,23 @@ procedure TRegExpr.Tail(p: PRegExprChar; val: PRegExprChar);
 // set the next-pointer at the end of a node chain
 var
   scan: PRegExprChar;
-  temp: PRegExprChar;
 begin
-  if p = @regdummy then
+  if p = @regDummy then
     Exit;
   // Find last node.
-  scan := p;
-  repeat
-    temp := regnext(scan);
-    if temp = nil then
-      Break;
-    scan := temp;
-  until False;
+  scan := regLast(p);
   // Set Next 'pointer'
   if val < scan then
-    PRENextOff(AlignToPtr(scan + REOpSz))^ := -(scan - val) // ###0.948
+    unaligned(PRENextOff(AlignToPtr(scan + REOpSz))^) := -(scan - val)
     // work around PWideChar subtraction bug (Delphi uses
     // shr after subtraction to calculate widechar distance %-( )
     // so, if difference is negative we have .. the "feature" :(
-    // I could wrap it in $IFDEF UniCode, but I didn't because
+    // I could wrap it in $IFDEF UnicodeRE, but I didn't because
     // "P – Q computes the difference between the address given
     // by P (the higher address) and the address given by Q (the
     // lower address)" - Delphi help quotation.
   else
-    PRENextOff(AlignToPtr(scan + REOpSz))^ := val - scan; // ###0.933
+    unaligned(PRENextOff(AlignToPtr(scan + REOpSz))^) := val - scan;
 end; { of procedure TRegExpr.Tail
   -------------------------------------------------------------- }
 
@@ -1855,92 +2551,191 @@ procedure TRegExpr.OpTail(p: PRegExprChar; val: PRegExprChar);
 // regtail on operand of first argument; nop if operandless
 begin
   // "Operandless" and "op != OP_BRANCH" are synonymous in practice.
-  if (p = nil) or (p = @regdummy) or (PREOp(p)^ <> OP_BRANCH) then
+  if (p = nil) or (p = @regDummy) or
+     (unaligned(PREOp(p)^) <> OP_BRANCH) and (unaligned(PREOp(p)^) <> OP_GBRANCH) and
+     (unaligned(PREOp(p)^) <> OP_GBRANCH_EX) and (unaligned(PREOp(p)^) <> OP_GBRANCH_EX_CI)
+  then
     Exit;
-  Tail(p + REOpSz + RENextOffSz, val); // ###0.933
+  Tail(p + REOpSz + RENextOffSz + REBranchArgSz, val);
 end; { of procedure TRegExpr.OpTail
   -------------------------------------------------------------- }
 
-function TRegExpr.EmitNode(op: TREOp): PRegExprChar; // ###0.933
+function TRegExpr.EmitNode(op: TREOp): PRegExprChar;
 // emit a node, return location
 begin
-  Result := regcode;
-  if Result <> @regdummy then
+  Result := regCode;
+  if Result <> @regDummy then
   begin
-    PREOp(regcode)^ := op;
-    Inc(regcode, REOpSz);
-    PRENextOff(AlignToPtr(regcode))^ := 0; // Next "pointer" := nil
-    Inc(regcode, RENextOffSz);
+    unaligned(PREOp(regCode)^) := op;
+    Inc(regCode, REOpSz);
+    unaligned(PRENextOff(AlignToPtr(regCode))^) := 0; // Next "pointer" := nil
+    Inc(regCode, RENextOffSz);
 
-    if (op = OP_EXACTLY) or (op = OP_EXACTLYCI) then
-      regExactlyLen := PLongInt(regcode)
+    if (op = OP_EXACTLY) or (op = OP_EXACTLY_CI) then
+      regExactlyLen := PLongInt(regCode)
     else
       regExactlyLen := nil;
 
     {$IFDEF DebugSynRegExpr}
-    if regcode - programm > regsize then
+    if regcode - programm > regCodeSize then
       raise Exception.Create('TRegExpr.EmitNode buffer overrun');
     {$ENDIF}
   end
   else
-    Inc(regsize, REOpSz + RENextOffSz);
+    Inc(regCodeSize, REOpSz + RENextOffSz);
     // compute code size without code generation
 end; { of function TRegExpr.EmitNode
   -------------------------------------------------------------- }
 
-procedure TRegExpr.EmitC(ch: REChar); {$IFDEF InlineFuncs}inline;{$ENDIF}
+function TRegExpr.EmitBranch: PRegExprChar;
 begin
-  if regcode <> @regdummy then
+  Result := EmitNode(OP_BRANCH);
+  EmitC(#0);
+  EmitC(#0);
+end;
+
+procedure TRegExpr.EmitC(ch: REChar);
+begin
+  if regCode <> @regDummy then
   begin
-    regcode^ := ch;
-    Inc(regcode);
+    regCode^ := ch;
+    Inc(regCode);
     {$IFDEF DebugSynRegExpr}
-    if regcode - programm > regsize then
+    if regcode - programm > regCodeSize then
       raise Exception.Create('TRegExpr.EmitC buffer overrun');
     {$ENDIF}
   end
   else
-    Inc(regsize, REOpSz); // Type of p-code pointer always is ^REChar
+    Inc(regCodeSize, REOpSz); // Type of p-code pointer always is ^REChar
 end; { of procedure TRegExpr.EmitC
   -------------------------------------------------------------- }
 
-procedure TRegExpr.EmitInt(AValue: LongInt); {$IFDEF InlineFuncs}inline;{$ENDIF}
+procedure TRegExpr.EmitInt(AValue: LongInt);
 begin
-  if regcode <> @regdummy then
+  if regCode <> @regDummy then
   begin
-    PLongInt(regcode)^ := AValue;
-    Inc(regcode, RENumberSz);
+    unaligned(PLongInt(regCode)^) := AValue;
+    Inc(regCode, RENumberSz);
     {$IFDEF DebugSynRegExpr}
-    if regcode - programm > regsize then
+    if regcode - programm > regCodeSize then
       raise Exception.Create('TRegExpr.EmitInt buffer overrun');
     {$ENDIF}
   end
   else
-    Inc(regsize, RENumberSz);
+    Inc(regCodeSize, RENumberSz);
 end;
 
-procedure TRegExpr.InsertOperator(op: TREOp; opnd: PRegExprChar; sz: integer);
+function TRegExpr.EmitNodeWithGroupIndex(op: TREOp; AIndex: Integer): PRegExprChar;
+begin
+  Result := EmitNode(op);
+  EmitInt(AIndex);  // TReGroupIndex = LongInt;
+end;
+
+function TRegExpr.EmitGroupRef(AIndex: Integer; AIgnoreCase: Boolean): PRegExprChar;
+begin
+  if AIgnoreCase then
+    Result := EmitNode(OP_BSUBEXP_CI)
+  else
+    Result := EmitNode(OP_BSUBEXP);
+  EmitInt(AIndex);  // TReGroupIndex = LongInt;
+end;
+
+{$IFDEF FastUnicodeData}
+procedure TRegExpr.FindCategoryName(var scan: PRegExprChar; var ch1, ch2: REChar);
+// scan: points into regex string after '\p', to find category name
+// ch1, ch2: 2-char name of category; ch2 can be #0
+var
+  ch: REChar;
+  pos1, pos2, namePtr: PRegExprChar;
+  nameLen: Integer;
+begin
+  ch1 := #0;
+  ch2 := #0;
+  ch := scan^;
+  if IsCategoryFirstChar(ch) then
+  begin
+    ch1 := ch;
+    Exit;
+  end;
+  if ch = '{' then
+  begin
+    pos1 := scan;
+    pos2 := pos1;
+    while (pos2 < fRegexEnd) and (pos2^ <> '}') do
+      Inc(pos2);
+    if pos2 >= fRegexEnd then
+      Error(reeIncorrectBraces);
+
+    namePtr := pos1+1;
+    nameLen := pos2-pos1-1;
+    Inc(scan, nameLen+1);
+
+    if nameLen<1 then
+      Error(reeBadUnicodeCategory);
+    if nameLen>2 then
+      Error(reeBadUnicodeCategory);
+
+    if nameLen = 1 then
+    begin
+      ch1 := namePtr^;
+      ch2 := #0;
+      if not IsCategoryFirstChar(ch1) then
+        Error(reeBadUnicodeCategory);
+      Exit;
+    end;
+
+    if nameLen = 2 then
+    begin
+      ch1 := unaligned(namePtr^);
+      ch2 := unaligned((namePtr+1)^);
+      if not IsCategoryChars(ch1, ch2) then
+        Error(reeBadUnicodeCategory);
+      Exit;
+    end;
+  end
+  else
+    Error(reeBadUnicodeCategory);
+end;
+
+function TRegExpr.EmitCategoryMain(APositive: Boolean): PRegExprChar;
+var
+  ch, ch2: REChar;
+begin
+  Inc(regParse);
+  if regParse >= fRegexEnd then
+    Error(reeBadUnicodeCategory);
+  FindCategoryName(regParse, ch, ch2);
+  if APositive then
+    Result := EmitNode(OP_ANYCATEGORY)
+  else
+    Result := EmitNode(OP_NOTCATEGORY);
+  EmitC(ch);
+  EmitC(ch2);
+end;
+{$ENDIF}
+
+procedure TRegExpr.InsertOperator(op: TREOp; opnd: PRegExprChar; sz: Integer);
 // insert an operator in front of already-emitted operand
 // Means relocating the operand.
 var
   src, dst, place: PRegExprChar;
-  i: integer;
+  i: Integer;
 begin
-  if regcode = @regdummy then
+  if regCode = @regDummy then
   begin
-    Inc(regsize, sz);
+    Inc(regCodeSize, sz);
     Exit;
   end;
   // move code behind insert position
-  src := regcode;
-  Inc(regcode, sz);
+  src := regCode;
+  Inc(regCode, sz);
   {$IFDEF DebugSynRegExpr}
-  if regcode - programm > regsize then
+  if regCode - programm > regCodeSize then
     raise Exception.Create('TRegExpr.InsertOperator buffer overrun');
-  // if (opnd<regcode) or (opnd-regcode>regsize) then
-  // raise Exception.Create('TRegExpr.InsertOperator invalid opnd');
+   if fSecondPass and ( (opnd<regCodeWork) or (opnd-regCodeWork>regCodeSize) ) then
+   raise Exception.Create('TRegExpr.InsertOperator invalid opnd');
   {$ENDIF}
-  dst := regcode;
+  dst := regCode;
   while src > opnd do
   begin
     Dec(dst);
@@ -1948,17 +2743,53 @@ begin
     dst^ := src^;
   end;
   place := opnd; // Op node, where operand used to be.
-  PREOp(place)^ := op;
+  unaligned(PREOp(place)^) := op;
   Inc(place, REOpSz);
   for i := 1 + REOpSz to sz do
   begin
-    place^ := #0;
+    unaligned(place^) := #0;
     Inc(place);
   end;
+  for i := 0 to regNumBrackets - 1 do
+    if (GrpOpCodes[i] <> nil) and (GrpOpCodes[i] >= opnd) then
+      GrpOpCodes[i] := GrpOpCodes[i] + sz;
 end; { of procedure TRegExpr.InsertOperator
   -------------------------------------------------------------- }
 
-function FindSkippedMetaLen(PStart, PEnd: PRegExprChar): integer; {$IFDEF InlineFuncs}inline;{$ENDIF}
+procedure TRegExpr.RemoveOperator(opnd: PRegExprChar; sz: Integer);
+// remove an operator in front of already-emitted operand
+// Means relocating the operand.
+var
+  src, dst: PRegExprChar;
+  i: Integer;
+begin
+  if regCode = @regDummy then
+  begin
+    // Do not decrement regCodeSize => the fSecondPass may temporary fill the extra memory;
+    Exit;
+  end;
+  // move code behind insert position
+  {$IFDEF DebugSynRegExpr}
+   if fSecondPass and ( (opnd<regCodeWork) or (opnd>=regCodeWork+regCodeSize) ) then
+   raise Exception.Create('TRegExpr.RemoveOperator() invalid opnd');
+  if (sz > regCodeSize-(opnd-regCodeWork)) then
+    raise Exception.Create('TRegExpr.RemoveOperator buffer underrun');
+  {$ENDIF}
+  src := opnd + sz;
+  dst := opnd;
+  while src < regCode do
+  begin
+    dst^ := src^;
+    Inc(dst);
+    Inc(src);
+  end;
+  Dec(regCode, sz);
+  for i := 0 to regNumBrackets - 1 do
+    if (GrpOpCodes[i] <> nil) and (GrpOpCodes[i] > opnd) then
+      GrpOpCodes[i] := GrpOpCodes[i] - sz;
+end;
+
+function FindSkippedMetaLen(PStart, PEnd: PRegExprChar): Integer; {$IFDEF InlineFuncs}inline;{$ENDIF}
 // find length of initial segment of PStart string consisting
 // entirely of characters not from IsMetaSymbol1.
 begin
@@ -1974,12 +2805,16 @@ end;
 
 const
   // Flags to be passed up and down.
-  flag_HasWidth = 01; // Known never to match nil string.
-  flag_Simple = 02; // Simple enough to be OP_STAR/OP_PLUS/OP_BRACES operand.
-  flag_SpecStart = 04; // Starts with * or +.
-  flag_Worst = 0; // Worst case.
+  FLAG_WORST = 0; // Worst case
+  FLAG_HASWIDTH = 1; // Cannot match empty string
+  FLAG_SIMPLE = 2; // Simple enough to be OP_STAR/OP_PLUS/OP_BRACES operand
+  FLAG_SPECSTART = 4; // Starts with * or +
+  FLAG_LOOP = 8; // Has eithe *, + or {,n} with n>=2
+  FLAG_GREEDY = 16; // Has any greedy code
+  FLAG_LOOKAROUND = 32; // "Piece" (ParsePiece) is look-around
+  FLAG_NOT_QUANTIFIABLE = 64; // "Piece" (ParsePiece) is look-around
 
-  {$IFDEF UniCode}
+  {$IFDEF UnicodeRE}
   RusRangeLoLow = #$430; // 'а'
   RusRangeLoHigh = #$44F; // 'я'
   RusRangeHiLow = #$410; // 'А'
@@ -1991,17 +2826,19 @@ const
   RusRangeHiHigh = #$DF; // 'Я' in cp1251
   {$ENDIF}
 
-function TRegExpr.FindInCharClass(ABuffer: PRegExprChar; AChar: REChar; AIgnoreCase: boolean): boolean;
+function TRegExpr.FindInCharClass(ABuffer: PRegExprChar; AChar: REChar; AIgnoreCase: Boolean): Boolean;
 // Buffer contains char pairs: (Kind, Data), where Kind is one of OpKind_ values,
 // and Data depends on Kind
 var
+  OpKind: REChar;
   ch, ch2: REChar;
-  N, i: integer;
+  N, i: Integer;
 begin
   if AIgnoreCase then
     AChar := _UpperCase(AChar);
   repeat
-    case ABuffer^ of
+    OpKind := ABuffer^;
+    case OpKind of
       OpKind_End:
         begin
           Result := False;
@@ -2012,45 +2849,48 @@ begin
         begin
           Inc(ABuffer);
           ch := ABuffer^;
-          Inc(ABuffer);
-          ch2 := ABuffer^;
-          Inc(ABuffer);
-          {
-          // if AIgnoreCase, ch, ch2 are upcased in opcode
-          if AIgnoreCase then
+          if (AChar >= ch) then
           begin
-            ch := _UpperCase(ch);
-            ch2 := _UpperCase(ch2);
-          end;
-          }
-          if (AChar >= ch) and (AChar <= ch2) then
-          begin
-            Result := True;
-            Exit;
-          end;
+            Inc(ABuffer);
+            ch2 := ABuffer^;
+            {
+            // if AIgnoreCase, ch, ch2 are upcased in opcode
+            if AIgnoreCase then
+            begin
+              ch := _UpperCase(ch);
+              ch2 := _UpperCase(ch2);
+            end;
+            }
+            if (AChar <= ch2) then
+            begin
+              Result := True;
+              Exit;
+            end;
+            Inc(ABuffer);
+          end
+          else
+            Inc(ABuffer, 2);
         end;
 
       OpKind_MetaClass:
         begin
           Inc(ABuffer);
           N := Ord(ABuffer^);
-          Inc(ABuffer);
           if CharCheckers[N](AChar) then
           begin
             Result := True;
             Exit
           end;
+          Inc(ABuffer);
         end;
 
       OpKind_Char:
         begin
           Inc(ABuffer);
-          N := PLongInt(ABuffer)^;
+          N := unaligned(PLongInt(ABuffer)^);
           Inc(ABuffer, RENumberSz);
-          for i := 1 to N do
-          begin
+          repeat
             ch := ABuffer^;
-            Inc(ABuffer);
             {
             // already upcased in opcode
             if AIgnoreCase then
@@ -2061,55 +2901,85 @@ begin
               Result := True;
               Exit;
             end;
-          end;
+            Inc(ABuffer);
+            dec(n);
+          until n = 0;
         end;
 
+      {$IFDEF FastUnicodeData}
+      OpKind_CategoryYes,
+      OpKind_CategoryNo:
+        begin
+          Inc(ABuffer);
+          ch := ABuffer^;
+          Inc(ABuffer);
+          ch2 := ABuffer^;
+          Inc(ABuffer);
+          Result := CheckCharCategory(AChar, ch, ch2);
+          if OpKind = OpKind_CategoryNo then
+            Result := not Result;
+          if Result then
+            Exit;
+        end;
+      {$ENDIF}
+    {$IFDEF WITH_REGEX_ASSERT}
       else
         Error(reeBadOpcodeInCharClass);
+    {$ENDIF}
     end;
   until False; // assume that Buffer is ended correctly
 end;
 
 
-procedure TRegExpr.GetCharSetFromWordChars(var ARes: TRegExprCharset);
+procedure TRegExpr.GetCharSetFromWordChars(var ARes: TRegExprCharSet);
+{$IFDEF UseWordChars}
 var
-  i: integer;
+  i: Integer;
   ch: REChar;
+{$ENDIF}
 begin
+  {$IFDEF UseWordChars}
   ARes := [];
   for i := 1 to Length(fWordChars) do
   begin
     ch := fWordChars[i];
-    {$IFDEF UniCode}
+    {$IFDEF UnicodeRE}
     if Ord(ch) <= $FF then
     {$ENDIF}
-      Include(ARes, byte(ch));
+      Include(ARes, Byte(ch));
   end;
+  {$ELSE}
+  ARes := RegExprWordSet;
+  {$ENDIF}
 end;
 
 procedure TRegExpr.GetCharSetFromSpaceChars(var ARes: TRegExprCharset);
-
+{$IFDEF UseSpaceChars}
 var
-  i: integer;
+  i: Integer;
   ch: REChar;
-
+{$ENDIF}
 begin
+  {$IFDEF UseSpaceChars}
   ARes := [];
   for i := 1 to Length(fSpaceChars) do
   begin
     ch := fSpaceChars[i];
-    {$IFDEF UniCode}
+    {$IFDEF UnicodeRE}
     if Ord(ch) <= $FF then
     {$ENDIF}
-      Include(ARes, byte(ch));
+      Include(ARes, Byte(ch));
   end;
+  {$ELSE}
+  ARes := RegExprSpaceSet;
+  {$ENDIF}
 end;
 
-procedure TRegExpr.GetCharSetFromCharClass(ABuffer: PRegExprChar; AIgnoreCase: boolean; var ARes: TRegExprCharset);
+procedure TRegExpr.GetCharSetFromCharClass(ABuffer: PRegExprChar; AIgnoreCase: Boolean; var ARes: TRegExprCharset);
 var
   ch, ch2: REChar;
   TempSet: TRegExprCharSet;
-  N, i: integer;
+  N, i: Integer;
 begin
   ARes := [];
   TempSet := [];
@@ -2124,13 +2994,16 @@ begin
           ch := ABuffer^;
           Inc(ABuffer);
           ch2 := ABuffer^;
+          {$IFDEF UnicodeRE}
+          if Ord(ch2) > $FF then
+            ch2 := REChar($FF);
+          {$ENDIF}
           Inc(ABuffer);
-          for i := Ord(ch) to
-            {$IFDEF UniCode} Min(Ord(ch2), $FF) {$ELSE} Ord(ch2) {$ENDIF} do
+          for i := Ord(ch) to Ord(ch2) do
           begin
-            Include(ARes, byte(i));
+            Include(ARes, Byte(i));
             if AIgnoreCase then
-              Include(ARes, byte(InvertCase(REChar(i))));
+              Include(ARes, Byte(InvertCase(REChar(i))));
           end;
         end;
 
@@ -2198,67 +3071,84 @@ begin
               ARes := ARes + RegExprUpperAzSet;
           end
           else
+          if N = CheckerIndex_AnyLineBreak then
+          begin
+            ARes := ARes + RegExprLineSeparatorsSet;
+            //we miss U+2028 and U+2029 here
+          end
+          else
             Error(reeBadOpcodeInCharClass);
         end;
 
       OpKind_Char:
         begin
           Inc(ABuffer);
-          N := PLongInt(ABuffer)^;
+          N := unaligned(PLongInt(ABuffer)^);
           Inc(ABuffer, RENumberSz);
           for i := 1 to N do
           begin
             ch := ABuffer^;
             Inc(ABuffer);
-            {$IFDEF UniCode}
+            {$IFDEF UnicodeRE}
             if Ord(ch) <= $FF then
             {$ENDIF}
             begin
-              Include(ARes, byte(ch));
+              Include(ARes, Byte(ch));
               if AIgnoreCase then
-                Include(ARes, byte(InvertCase(ch)));
+                Include(ARes, Byte(InvertCase(ch)));
             end;
           end;
         end;
 
+      {$IFDEF FastUnicodeData}
+      OpKind_CategoryYes,
+      OpKind_CategoryNo:
+        begin
+          // usage of FirstCharSet makes no sense for regex with \p \P
+          ARes := RegExprAllSet;
+          Exit;
+        end;
+      {$ENDIF}
+    {$IFDEF WITH_REGEX_ASSERT}
       else
         Error(reeBadOpcodeInCharClass);
+    {$ENDIF}
     end;
   until False; // assume that Buffer is ended correctly
 end;
 
 
-function TRegExpr.GetModifierG: boolean;
+function TRegExpr.GetModifierG: Boolean;
 begin
   Result := fModifiers.G;
 end;
 
-function TRegExpr.GetModifierI: boolean;
+function TRegExpr.GetModifierI: Boolean;
 begin
   Result := fModifiers.I;
 end;
 
-function TRegExpr.GetModifierM: boolean;
+function TRegExpr.GetModifierM: Boolean;
 begin
   Result := fModifiers.M;
 end;
 
-function TRegExpr.GetModifierR: boolean;
+function TRegExpr.GetModifierR: Boolean;
 begin
   Result := fModifiers.R;
 end;
 
-function TRegExpr.GetModifierS: boolean;
+function TRegExpr.GetModifierS: Boolean;
 begin
   Result := fModifiers.S;
 end;
 
-function TRegExpr.GetModifierX: boolean;
+function TRegExpr.GetModifierX: Boolean;
 begin
   Result := fModifiers.X;
 end;
 
-function TRegExpr.CompileRegExpr(ARegExp: PRegExprChar): boolean;
+function TRegExpr.CompileRegExpr(ARegExp: PRegExprChar): Boolean;
 // Compile a regular expression into internal code
 // We can't allocate space until we know how big the compiled form will be,
 // but we can't compile it (and thus know how big it is) until we've got a
@@ -2271,17 +3161,19 @@ function TRegExpr.CompileRegExpr(ARegExp: PRegExprChar): boolean;
 // Beware that the optimization-preparation code in here knows about some
 // of the structure of the compiled regexp.
 var
-  scan, longest, longestTemp: PRegExprChar;
-  Len, LenTemp: integer;
-  flags: integer;
+  scan, scanTemp, longest, longestTemp: PRegExprChar;
+  Len, LenTemp: Integer;
+  FlagTemp, MaxMatchLen: integer;
+  op: TREOp;
 begin
-  Result := False; // life too dark
-  flags := 0;
-  regparse := nil; // for correct error handling
-  regexpBegin := ARegExp;
+  Result := False;
+  FlagTemp := 0;
+  regParse := nil; // for correct error handling
   regExactlyLen := nil;
 
-  ClearInternalIndexes;
+  GrpCount := 0;
+  ParsedGrpCount := 0;
+  GrpNames.Clear;
   fLastError := reeOk;
   fLastErrorOpcode := TREOp(0);
 
@@ -2299,83 +3191,117 @@ begin
     end;
 
     fProgModifiers := fModifiers;
-    // well, may it's paranoia. I'll check it later... !!!!!!!!
+    // well, may it's paranoia. I'll check it later.
 
-    // First pass: determine size, legality.
+    // First pass: calculate opcode size, validate regex
     fSecondPass := False;
     fCompModifiers := fModifiers;
-    regparse := ARegExp;
-    regnpar := 1;
-    regsize := 0;
-    regcode := @regdummy;
+    regParse := ARegExp;
+    regNumBrackets := 1;
+    regCodeSize := 0;
+    regCode := @regDummy;
+    regCodeWork := nil;
+
     EmitC(OP_MAGIC);
-    if ParseReg(0, flags) = nil then
+    if ParseReg(False, FlagTemp) = nil then begin
+      regNumBrackets := 0; // Not calling InitInternalGroupData => array sizes not adjusted for FillChar
       Exit;
+    end;
 
-    // Allocate space.
-    GetMem(programm, regsize * SizeOf(REChar));
+    // Allocate memory
+    GetMem(programm, regCodeSize * SizeOf(REChar));
+    InitInternalGroupData;
 
-    // Second pass: emit code.
+    // Second pass: emit opcode
     fSecondPass := True;
     fCompModifiers := fModifiers;
-    regparse := ARegExp;
-    regnpar := 1;
-    regcode := programm;
+    regParse := ARegExp;
+    regNumBrackets := 1;
+    GrpCount := ParsedGrpCount;
+    ParsedGrpCount := 0;
+    regCode := programm;
+    regCodeWork := programm + REOpSz;
+
     EmitC(OP_MAGIC);
-    if ParseReg(0, flags) = nil then
+    if ParseReg(False, FlagTemp) = nil then
       Exit;
 
     // Dig out information for optimizations.
-    {$IFDEF UseFirstCharSet} // ###0.929
+    IsFixedLengthEx(op, FMinMatchLen, MaxMatchLen);
+    {$IFDEF UseFirstCharSet}
     FirstCharSet := [];
-    FillFirstCharSet(programm + REOpSz);
+    FillFirstCharSet(regCodeWork);
     for Len := 0 to 255 do
-      FirstCharArray[Len] := byte(Len) in FirstCharSet;
+      FirstCharArray[Len] := Byte(Len) in FirstCharSet;
     {$ENDIF}
 
-    reganchored := #0;
-    regmust := nil;
-    regmustlen := 0;
-    regmustString := '';
+    regAnchored := raNone;
+    regMust := nil;
+    regMustLen := 0;
+    regMustString := '';
 
-    scan := programm + REOpSz; // First OP_BRANCH.
-    if PREOp(regnext(scan))^ = OP_EEND then
-    begin // Only one top-level choice.
-      scan := scan + REOpSz + RENextOffSz;
-
-      // Starting-point info.
-      if PREOp(scan)^ = OP_BOL then
-        Inc(reganchored);
-
-      // If there's something expensive in the r.e., find the longest
-      // literal string that must appear and make it the regmust. Resolve
-      // ties in favor of later strings, since the regstart check works
-      // with the beginning of the r.e. and avoiding duplication
-      // strengthens checking. Not a strong reason, but sufficient in the
-      // absence of others.
-      if (flags and flag_SpecStart) <> 0 then
-      begin
-        longest := nil;
-        Len := 0;
-        while scan <> nil do
-        begin
-          if PREOp(scan)^ = OP_EXACTLY then
-          begin
-            longestTemp := scan + REOpSz + RENextOffSz + RENumberSz;
-            LenTemp := PLongInt(scan + REOpSz + RENextOffSz)^;
-            if LenTemp >= Len then
-            begin
-              longest := longestTemp;
-              Len := LenTemp;
-            end;
-          end;
-          scan := regnext(scan);
-        end;
-        regmust := longest;
-        regmustlen := Len;
-        if regmustlen > 1 then // don't use regmust if too short
-          SetString(regmustString, regmust, regmustlen);
+    scan := regCodeWork; // First OP_BRANCH.
+    // Starting-point info.
+    if unaligned(PREOp(scan)^) = OP_BOL then
+      regAnchored := raBOL
+    else
+    if unaligned(PREOp(scan)^) = OP_EOL then
+      regAnchored := raEOL
+    else
+    if unaligned(PREOp(scan)^) = OP_CONTINUE_POS then
+      regAnchored := raContinue
+    else
+    // ".*", ".*?", ".*+" at the very start of the pattern, only need to be
+    // tested from the start-pos of the InputString.
+    // If a pattern matches, then the ".*" will always go forward to where the
+    // rest of the pattern starts matching
+    // OP_ANY is "ModifierS=True"
+    if (unaligned(PREOp(scan)^) = OP_STAR) or (unaligned(PREOp(scan)^) = OP_STAR_NG) or (unaligned(PREOp(scan)^) = OP_STAR_POSS) then begin
+      scanTemp := AlignToInt(scan + REOpSz + RENextOffSz);
+      if unaligned(PREOp(scanTemp)^) = OP_ANY then
+        regAnchored := raOnlyOnce;
+    end
+    else
+    // "{0,} is the same as ".*". So the same optimization applies
+    if (unaligned(PREOp(scan)^) = OP_BRACES) or (unaligned(PREOp(scan)^) = OP_BRACES_NG) or (unaligned(PREOp(scan)^) = OP_BRACES_POSS) then begin
+      scanTemp := AlignToInt(scan + REOpSz + RENextOffSz);
+      if (unaligned(PREBracesArg(scanTemp)^) = 0)  // BracesMinCount
+      and (unaligned(PREBracesArg(scanTemp + REBracesArgSz)^) = MaxBracesArg)  // BracesMaxCount
+      then begin
+        scanTemp := AlignToPtr(scanTemp + REBracesArgSz + REBracesArgSz);
+        if unaligned(PREOp(scanTemp)^) = OP_ANY then
+          regAnchored := raOnlyOnce;
       end;
+    end;
+
+    // If there's something expensive in the r.e., find the longest
+    // literal string that must appear and make it the regMust. Resolve
+    // ties in favor of later strings, since the regstart check works
+    // with the beginning of the r.e. and avoiding duplication
+    // strengthens checking. Not a strong reason, but sufficient in the
+    // absence of others.
+    if (FlagTemp and FLAG_SPECSTART) <> 0 then
+    begin
+      longest := nil;
+      Len := 0;
+      while scan <> nil do
+      begin
+        if unaligned(PREOp(scan)^) = OP_EXACTLY then
+        begin
+          longestTemp := scan + REOpSz + RENextOffSz + RENumberSz;
+          LenTemp := unaligned(PLongInt(scan + REOpSz + RENextOffSz)^);
+          if LenTemp >= Len then
+          begin
+            longest := longestTemp;
+            Len := LenTemp;
+          end;
+        end;
+        scan := regNext(scan);
+      end;
+      regMust := longest;
+      regMustLen := Len;
+      if regMustLen > 1 then // don't use regMust if too short
+        SetString(regMustString, regMust, regMustLen);
     end;
 
     Result := True;
@@ -2384,60 +3310,62 @@ begin
     begin
       if not Result then
         InvalidateProgramm;
-      regexpBegin := nil;
-      regexpIsCompiled := Result; // ###0.944
     end;
   end;
 
 end; { of function TRegExpr.CompileRegExpr
   -------------------------------------------------------------- }
 
-procedure TRegExpr.SetUseOsLineEndOnReplace(AValue: boolean);
+function TRegExpr.ParseReg(InBrackets: Boolean; var FlagParse: Integer): PRegExprChar;
 begin
-  if FUseOsLineEndOnReplace = AValue then
-    Exit;
-  FUseOsLineEndOnReplace := AValue;
-  if FUseOsLineEndOnReplace then
-    FReplaceLineEnd := sLineBreak
-  else
-    FReplaceLineEnd := #10;
+  Result := DoParseReg(InBrackets, True, FlagParse, OP_OPEN, OP_CLOSE);
 end;
 
-function TRegExpr.ParseReg(paren: integer; var flagp: integer): PRegExprChar;
+function TRegExpr.DoParseReg(InBrackets, IndexBrackets: Boolean;
+  var FlagParse: Integer; BeginGroupOp, EndGroupOP: TReOp): PRegExprChar;
 // regular expression, i.e. main body or parenthesized thing
 // Caller must absorb opening parenthesis.
 // Combining parenthesis handling with the base level of regular expression
 // is a trifle forced, but the need to tie the tails of the branches to what
 // follows makes it hard to avoid.
 var
-  ret, br, ender: PRegExprChar;
-  parno: integer;
-  flags: integer;
+  ret, br, ender, brStart: PRegExprChar;
+  NBrackets: Integer;
+  FlagTemp: Integer;
   SavedModifiers: TRegExprModifiers;
+  HasGBranch, HasChoice: Boolean;
 begin
-  flags := 0;
   Result := nil;
-  flagp := flag_HasWidth; // Tentatively.
-  parno := 0; // eliminate compiler stupid warning
+  FlagTemp := 0;
+  FlagParse := FLAG_HASWIDTH; // Tentatively.
+  NBrackets := 0;
   SavedModifiers := fCompModifiers;
 
   // Make an OP_OPEN node, if parenthesized.
-  if paren <> 0 then
+  ret := nil;
+  if InBrackets then
   begin
-    if regnpar >= NSUBEXP then
-    begin
-      Error(reeCompParseRegTooManyBrackets);
-      Exit;
-    end;
-    parno := regnpar;
-    Inc(regnpar);
-    ret := EmitNode(TREOp(Ord(OP_OPEN) + parno));
-  end
-  else
-    ret := nil;
-
+    if IndexBrackets then begin
+      if regNumBrackets >= RegexMaxMaxGroups then
+      begin
+        Error(reeCompParseRegTooManyBrackets);
+        Exit;
+      end;
+      NBrackets := regNumBrackets;
+      Inc(regNumBrackets);
+      if BeginGroupOp <> OP_NONE then
+        ret := EmitNodeWithGroupIndex(BeginGroupOp, NBrackets);
+      if fSecondPass then
+        GrpOpCodes[NBrackets] := ret;
+    end
+    else
+    if BeginGroupOp <> OP_NONE then
+      ret := EmitNode(BeginGroupOp);
+  end;
+  
   // Pick up the branches, linking them together.
-  br := ParseBranch(flags);
+  br := ParseBranch(FlagTemp);
+  brStart := br;
   if br = nil then
   begin
     Result := nil;
@@ -2447,51 +3375,78 @@ begin
     Tail(ret, br) // OP_OPEN -> first.
   else
     ret := br;
-  if (flags and flag_HasWidth) = 0 then
-    flagp := flagp and not flag_HasWidth;
-  flagp := flagp or flags and flag_SpecStart;
-  while (regparse^ = '|') do
+  if (FlagTemp and FLAG_HASWIDTH) = 0 then
+    FlagParse := FlagParse and not FLAG_HASWIDTH;
+  FlagParse := FlagParse or FlagTemp and (FLAG_SPECSTART or FLAG_LOOP or FLAG_GREEDY);
+  HasGBranch := False;
+  HasChoice := regParse^ = '|';
+  while (regParse^ = '|') do
   begin
-    Inc(regparse);
-    br := ParseBranch(flags);
+    Inc(regParse);
+    br := ParseBranch(FlagTemp);
     if br = nil then
     begin
       Result := nil;
       Exit;
     end;
+    if br^ <> OP_BRANCH then
+      HasGBranch := True;
     Tail(ret, br); // OP_BRANCH -> OP_BRANCH.
-    if (flags and flag_HasWidth) = 0 then
-      flagp := flagp and not flag_HasWidth;
-    flagp := flagp or flags and flag_SpecStart;
+    if (FlagTemp and FLAG_HASWIDTH) = 0 then
+      FlagParse := FlagParse and not FLAG_HASWIDTH;
+    FlagParse := FlagParse or FlagTemp and (FLAG_SPECSTART or FLAG_LOOP or FLAG_GREEDY);
+  end;
+  if fSecondPass then begin
+    if HasGBranch then begin
+      if brStart^ = OP_BRANCH then
+        brStart^ := OP_GBRANCH;
+    end
+    else
+    if not HasChoice then
+      RemoveOperator(brStart, REOpSz + RENextOffSz + REBranchArgSz);
   end;
 
   // Make a closing node, and hook it on the end.
-  if paren <> 0 then
-    ender := EmitNode(TREOp(Ord(OP_CLOSE) + parno))
+  if InBrackets and (EndGroupOP <> OP_NONE) then begin
+    if IndexBrackets then
+      ender := EmitNodeWithGroupIndex(EndGroupOP, NBrackets)
+    else
+      ender := EmitNode(EndGroupOP);
+  end
+  else
+  if (EndGroupOP = OP_NONE) then begin
+    if HasChoice then
+      ender := EmitNode(OP_COMMENT) // need something to hook the branches' tails too
+    else
+      ender := nil;
+  end
   else
     ender := EmitNode(OP_EEND);
-  Tail(ret, ender);
 
-  // Hook the tails of the branches to the closing node.
-  br := ret;
-  while br <> nil do
-  begin
-    OpTail(br, ender);
-    br := regnext(br);
+  if ender <> nil then begin
+    Tail(ret, ender);
+
+    // Hook the tails of the branches to the closing node.
+    br := ret;
+    while br <> nil do
+    begin
+      OpTail(br, ender);
+      br := regNext(br);
+    end;
   end;
 
   // Check for proper termination.
-  if paren <> 0 then
-    if regparse^ <> ')' then
+  if InBrackets then
+    if regParse^ <> ')' then
     begin
       Error(reeCompParseRegUnmatchedBrackets);
       Exit;
     end
     else
-      Inc(regparse); // skip trailing ')'
-  if (paren = 0) and (regparse < fRegexEnd) then
+      Inc(regParse); // skip trailing ')'
+  if (not InBrackets) and (regParse < fRegexEnd) then
   begin
-    if regparse^ = ')' then
+    if regParse^ = ')' then
       Error(reeCompParseRegUnmatchedBrackets2)
     else
       Error(reeCompParseRegJunkOnEnd);
@@ -2502,30 +3457,42 @@ begin
 end; { of function TRegExpr.ParseReg
   -------------------------------------------------------------- }
 
-function TRegExpr.ParseBranch(var flagp: integer): PRegExprChar;
+function TRegExpr.ParseBranch(var FlagParse: Integer): PRegExprChar;
 // one alternative of an | operator
 // Implements the concatenation operator.
 var
   ret, chain, latest: PRegExprChar;
-  flags: integer;
+  FlagTemp: Integer;
 begin
-  flags := 0;
-  flagp := flag_Worst; // Tentatively.
+  FlagTemp := 0;
+  FlagParse := FLAG_WORST; // Tentatively.
 
-  ret := EmitNode(OP_BRANCH);
+  ret := EmitBranch;
   chain := nil;
-  while (regparse < fRegexEnd) and (regparse^ <> '|') and (regparse^ <> ')') do
+  while (regParse < fRegexEnd) and (regParse^ <> '|') and (regParse^ <> ')') do
   begin
-    latest := ParsePiece(flags);
+    latest := ParsePiece(FlagTemp);
     if latest = nil then
     begin
       Result := nil;
       Exit;
     end;
-    flagp := flagp or flags and flag_HasWidth;
+    if fSecondPass and
+       (latest <> nil) and (latest^ = OP_COMMENT) and
+       ( ((regParse < fRegexEnd) and (regParse^ <> '|') and (regParse^ <> ')')) or
+         (chain <> nil)
+       )
+    then begin
+      regCode := latest;
+      continue;
+    end;
+
+    FlagParse := FlagParse or FlagTemp and (FLAG_HASWIDTH or FLAG_LOOP or FLAG_GREEDY);
     if chain = nil // First piece.
-    then
-      flagp := flagp or flags and flag_SpecStart
+    then begin
+      FlagParse := FlagParse or FlagTemp and FLAG_SPECSTART;
+      MaybeGuardBranchPiece(ret);
+    end
     else
       Tail(chain, latest);
     chain := latest;
@@ -2537,7 +3504,75 @@ begin
 end; { of function TRegExpr.ParseBranch
   -------------------------------------------------------------- }
 
-function TRegExpr.ParsePiece(var flagp: integer): PRegExprChar;
+procedure TRegExpr.MaybeGuardBranchPiece(piece: PRegExprChar);
+var
+  opnd: PRegExprChar;
+  ch: REChar;
+begin
+  if not fSecondPass then
+    exit;
+
+  opnd := piece + REOpSz + RENextOffSz + REBranchArgSz;
+  while opnd <> nil do begin
+    case opnd^ of
+    OP_OPEN, OP_OPEN_ATOMIC, OP_CLOSE, OP_CLOSE_ATOMIC,
+    OP_COMMENT,
+    OP_BOL, OP_CONTINUE_POS, OP_RESET_MATCHPOS,
+    OP_BOUND, OP_NOTBOUND,
+    OP_BACK:
+      opnd := regNext(opnd);
+    OP_PLUS, OP_PLUS_NG, OP_PLUS_POSS:
+      opnd := opnd + REOpSz + RENextOffSz;
+    OP_BRACES, OP_BRACES_NG, OP_BRACES_POSS:
+      begin
+        if unaligned(PREBracesArg(AlignToPtr(opnd + REOpSz + RENextOffSz))^) >= 1 then
+          opnd := opnd + REOpSz + RENextOffSz + 2*REBracesArgSz;
+        break;
+      end;
+    OP_LOOPENTRY:
+      begin
+        if unaligned(PREBracesArg(AlignToInt(regNext(opnd) + REOpSz + RENextOffSz))^) >= 1 then
+          opnd := opnd + REOpSz + RENextOffSz;
+        break;
+      end;
+    OP_LOOKAROUND_OPTIONAL:
+      opnd := (opnd + 1 + RENextOffSz);
+    OP_LOOKAHEAD:  // could contain OP_OPEN....
+      begin
+        if ( (unaligned((opnd + 1 + RENextOffSz)^) = OP_EXACTLY) or
+            (unaligned((opnd + 1 + RENextOffSz)^) = OP_EXACTLY_CI)
+           ) and
+           (unaligned((regNext(opnd) + 1 + RENextOffSz)^) <> OP_LOOKAROUND_OPTIONAL)
+        then begin
+          opnd := (opnd + 1 + RENextOffSz);
+          break;
+        end
+        else
+          opnd := regNext(regNext(opnd));
+      end;
+    OP_LOOKAHEAD_NEG, OP_LOOKBEHIND, OP_LOOKBEHIND_NEG:
+      opnd := regNext(regNext(opnd));
+    else
+      break;
+    end;
+  end;
+  if opnd <> nil then
+    case opnd^ of
+    OP_EXACTLY: begin
+        piece^ := OP_GBRANCH_EX;
+        ch := unaligned((opnd + REOpSz + RENextOffSz + RENumberSz)^);
+        unaligned((piece + REOpSz + RENextOffSz)^) := ch;
+      end;
+    OP_EXACTLY_CI: begin
+        unaligned(piece^) := OP_GBRANCH_EX_CI;
+        ch := unaligned((opnd + REOpSz + RENextOffSz + RENumberSz)^);
+        unaligned((piece + REOpSz + RENextOffSz)^) := _UpperCase(ch);
+        unaligned((piece + REOpSz + RENextOffSz + 1)^) := _LowerCase(ch);
+      end;
+  end;
+end;
+
+function TRegExpr.ParsePiece(var FlagParse: Integer): PRegExprChar;
 // something followed by possible [*+?{]
 // Note that the branching code sequences used for ? and the general cases
 // of * and + and { are somewhat optimized:  they use the same OP_NOTHING node as
@@ -2569,7 +3604,7 @@ var
   TheOp: TREOp;
   NextNode: PRegExprChar;
 
-  procedure EmitComplexBraces(ABracesMin, ABracesMax: TREBracesArg; ANonGreedyOp: boolean); // ###0.940
+  procedure EmitComplexBraces(ABracesMin, ABracesMax: TREBracesArg; ANonGreedyOp, APossesive: boolean);
   {$IFDEF ComplexBraces}
   var
     off: TRENextOff;
@@ -2578,229 +3613,379 @@ var
     {$IFNDEF ComplexBraces}
     Error(reeComplexBracesNotImplemented);
     {$ELSE}
+    if APossesive then
+      TheOp := OP_LOOP_POSS
+    else
     if ANonGreedyOp then
-      TheOp := OP_LOOPNG
+      TheOp := OP_LOOP_NG
     else
       TheOp := OP_LOOP;
     InsertOperator(OP_LOOPENTRY, Result, REOpSz + RENextOffSz);
     NextNode := EmitNode(TheOp);
-    if regcode <> @regdummy then
+    if regCode <> @regDummy then
     begin
-      off := (Result + REOpSz + RENextOffSz) - (regcode - REOpSz - RENextOffSz);
+      off := (Result + REOpSz + RENextOffSz) - (regCode - REOpSz - RENextOffSz);
       // back to Atom after OP_LOOPENTRY
-      PREBracesArg(AlignToInt(regcode))^ := ABracesMin;
-      Inc(regcode, REBracesArgSz);
-      PREBracesArg(AlignToInt(regcode))^ := ABracesMax;
-      Inc(regcode, REBracesArgSz);
-      PRENextOff(AlignToPtr(regcode))^ := off;
-      Inc(regcode, RENextOffSz);
+      unaligned(PREBracesArg(AlignToInt(regCode))^) := ABracesMin;
+      Inc(regCode, REBracesArgSz);
+      unaligned(PREBracesArg(AlignToInt(regCode))^) := ABracesMax;
+      Inc(regCode, REBracesArgSz);
+      unaligned(PRENextOff(AlignToPtr(regCode))^) := off;
+      Inc(regCode, RENextOffSz);
       {$IFDEF DebugSynRegExpr}
-      if regcode - programm > regsize then
+      if regcode - programm > regCodeSize then
         raise Exception.Create
           ('TRegExpr.ParsePiece.EmitComplexBraces buffer overrun');
       {$ENDIF}
     end
     else
-      Inc(regsize, REBracesArgSz * 2 + RENextOffSz);
+      Inc(regCodeSize, REBracesArgSz * 2 + RENextOffSz);
     Tail(Result, NextNode); // OP_LOOPENTRY -> OP_LOOP
-    if regcode <> @regdummy then
+    if regCode <> @regDummy then
       Tail(Result + REOpSz + RENextOffSz, NextNode); // Atom -> OP_LOOP
     {$ENDIF}
   end;
 
-  procedure EmitSimpleBraces(ABracesMin, ABracesMax: TREBracesArg; ANonGreedyOp: boolean); // ###0.940
+  procedure EmitSimpleBraces(ABracesMin, ABracesMax: TREBracesArg; ANonGreedyOp, APossessive: Boolean);
   begin
-    if ANonGreedyOp // ###0.940
-    then
-      TheOp := OP_BRACESNG
+    if APossessive then
+      TheOp := OP_BRACES_POSS
+    else
+    if ANonGreedyOp then
+      TheOp := OP_BRACES_NG
     else
       TheOp := OP_BRACES;
     InsertOperator(TheOp, Result, REOpSz + RENextOffSz + REBracesArgSz * 2);
-    if regcode <> @regdummy then
+    if regCode <> @regDummy then
     begin
-      PREBracesArg(AlignToInt(Result + REOpSz + RENextOffSz))^ := ABracesMin;
-      PREBracesArg(AlignToInt(Result + REOpSz + RENextOffSz + REBracesArgSz))^ := ABracesMax;
+      unaligned(PREBracesArg(AlignToInt(Result + REOpSz + RENextOffSz))^) := ABracesMin;
+      unaligned(PREBracesArg(AlignToInt(Result + REOpSz + RENextOffSz + REBracesArgSz))^) := ABracesMax;
     end;
   end;
 
+  function DoParseBraceMinMax(var BMin, BMax: TREBracesArg): Boolean;
+  var
+    p: PRegExprChar;
+  begin
+    Result := False;
+    p := regParse;
+    while IsDigitChar(regParse^) do // <min> MUST appear
+      Inc(regParse);
+    if FAllowBraceWithoutMin and (regParse^ = ',') and (p = regParse) then
+    begin
+      if not ((unaligned((regParse+1)^) >= '0') and (unaligned((regParse+1)^) <= '9')) then
+        Exit;
+      BMin := 0
+    end
+    else
+    if (unaligned(regParse^) <> '}') and (unaligned(regParse^) <> ',') or (p = regParse) then
+    begin
+      if not FAllowLiteralBraceWithoutRange then
+        Error(reeIncorrectBraces);
+      Exit;
+    end
+    else
+      BMin := ParseNumber(p, regParse - 1);
+    if unaligned(regParse^) = ',' then
+    begin
+      Inc(regParse);
+      p := regParse;
+      while IsDigitChar(unaligned(regParse^)) do
+        Inc(regParse);
+      if unaligned(regParse^) <> '}' then
+      begin
+        if not FAllowLiteralBraceWithoutRange then
+          Error(reeIncorrectBraces);
+        Exit;
+      end;
+      if p = regParse then
+        BMax := MaxBracesArg
+      else
+        BMax := ParseNumber(p, regParse - 1);
+    end
+    else
+      BMax := BMin; // {n} == {n,n}
+    Result := True;
+  end;
+
+  function ParseBraceMinMax(var BMin, BMax: TREBracesArg): Boolean;
+  begin
+    Result := DoParseBraceMinMax(BMin, BMax);
+    if Result and (BMin > BMax) then
+    begin
+      Error(reeBracesMinParamGreaterMax);
+      Exit;
+    end;
+  end;
+
+  function CheckBraceIsLiteral: Boolean;
+  var
+    dummyBracesMin, dummyBracesMax: TREBracesArg;
+    savedRegParse: PRegExprChar;
+  begin
+    Result := False;
+    if not FAllowLiteralBraceWithoutRange then
+      exit;
+    savedRegParse := regParse;
+    Inc(regParse);
+    Result := not DoParseBraceMinMax(dummyBracesMin, dummyBracesMax);
+    regParse := savedRegParse;
+  end;
+
 var
-  op: REChar;
-  NonGreedyOp, NonGreedyCh: boolean; // ###0.940
-  flags: integer;
-  BracesMin, Bracesmax: TREBracesArg;
-  p: PRegExprChar;
+  op, nextch: REChar;
+  NonGreedyOp, NonGreedyCh, PossessiveCh: Boolean;
+  FlagTemp: Integer;
+  BracesMin, BracesMax: TREBracesArg;
+  savedRegParse: PRegExprChar;
 begin
-  flags := 0;
-  Result := ParseAtom(flags);
+  FlagTemp := 0;
+  Result := ParseAtom(FlagTemp);
   if Result = nil then
     Exit;
 
-  op := regparse^;
+  op := regParse^;
   if not ((op = '*') or (op = '+') or (op = '?') or (op = '{')) then
   begin
-    flagp := flags;
+    FlagParse := FlagTemp and not FLAG_LOOKAROUND;
     Exit;
   end;
-  if ((flags and flag_HasWidth) = 0) and (op <> '?') then
-  begin
-    Error(reePlusStarOperandCouldBeEmpty);
+
+  if (FlagTemp and FLAG_LOOKAROUND) <> 0 then begin
+    FlagTemp:= FlagTemp and not FLAG_LOOKAROUND;
+    FlagParse := FlagParse or FlagTemp and (FLAG_LOOP or FLAG_GREEDY);
+    BracesMin := 0;
+    if op = '{' then begin
+      savedRegParse := regParse;
+      Inc(regParse);
+      if not ParseBraceMinMax(BracesMin, BracesMax) then
+      begin
+        regParse := savedRegParse;
+        Exit;
+      end;
+    end;
+    if op = '+' then
+      BracesMin := 1;
+    if BracesMin = 0 then
+      EmitNode(OP_LOOKAROUND_OPTIONAL);
+
+    nextch := unaligned((regParse + 1)^);
+    if (nextch = '+') or  (nextch = '?') then
+      Inc(regParse);
+    Inc(regParse);
+    op := unaligned(regParse^);
+    if (op = '*') or (op = '+') or (op = '?') or
+       ( (op = '{') and not CheckBraceIsLiteral)
+    then
+      Error(reeNestedQuantif);
     Exit;
   end;
 
   case op of
     '*':
       begin
-        flagp := flag_Worst or flag_SpecStart;
-        NonGreedyCh := (regparse + 1)^ = '?'; // ###0.940
-        NonGreedyOp := NonGreedyCh or not fCompModifiers.G;
-        // ###0.940
-        if (flags and flag_Simple) = 0 then
+        if (FlagTemp and FLAG_NOT_QUANTIFIABLE) <> 0 then begin
+          Error(reeNotQuantifiable);
+          exit;
+        end;
+        FlagParse := FLAG_WORST or FLAG_SPECSTART or FLAG_LOOP;
+        nextch := unaligned((regParse + 1)^);
+        PossessiveCh := nextch = '+';
+        if PossessiveCh then
         begin
-          if NonGreedyOp // ###0.940
-          then
-            EmitComplexBraces(0, MaxBracesArg, NonGreedyOp)
+          NonGreedyCh := False;
+          NonGreedyOp := False;
+        end
+        else
+        begin
+          NonGreedyCh := nextch = '?';
+          NonGreedyOp := NonGreedyCh or not fCompModifiers.G;
+        end;
+        if not NonGreedyCh then
+          FlagParse := FlagParse or FLAG_GREEDY;
+        if (FlagTemp and (FLAG_SIMPLE or FLAG_HASWIDTH)) <> (FLAG_SIMPLE or FLAG_HASWIDTH) then
+        begin
+          if NonGreedyOp or PossessiveCh or ((FlagTemp and FLAG_HASWIDTH) = 0) then
+            EmitComplexBraces(0, MaxBracesArg, NonGreedyOp, PossessiveCh)
           else
-          begin // Emit x* as (x&|), where & means "self".
-            InsertOperator(OP_BRANCH, Result, REOpSz + RENextOffSz); // Either x
-            OpTail(Result, EmitNode(OP_BACK)); // and loop
-            OpTail(Result, Result); // back
-            Tail(Result, EmitNode(OP_BRANCH)); // or
-            Tail(Result, EmitNode(OP_NOTHING)); // nil.
+          begin
+            // Too complex for OP_STAR. Write loop using OP_BRANCH and OP_BACK.
+            // 1: OP_BRANCH with 2 branches - to allow backtracking
+            // 1st choice: loop-content
+            //             OP_BACK back to the branch
+            //                     execute another iteration of the branch, so each can backtrack
+            // 2nd choice: OP_NOTHING to exit
+            InsertOperator(OP_BRANCH, Result, REOpSz + RENextOffSz + REBranchArgSz);
+            OpTail(Result, EmitNode(OP_BACK));
+            OpTail(Result, Result);
+            Tail(Result, EmitBranch);
+            Tail(Result, EmitNode(OP_NOTHING));
+            MaybeGuardBranchPiece(Result);
           end
         end
         else
-        begin // Simple
-          if NonGreedyOp // ###0.940
-          then
-            TheOp := OP_STARNG
+        begin // Simple AND has Width
+          if PossessiveCh then
+            TheOp := OP_STAR_POSS
+          else
+          if NonGreedyOp then
+            TheOp := OP_STAR_NG
           else
             TheOp := OP_STAR;
           InsertOperator(TheOp, Result, REOpSz + RENextOffSz);
         end;
-        if NonGreedyCh // ###0.940
-        then
-          Inc(regparse); // Skip extra char ('?')
+        if NonGreedyCh or PossessiveCh then
+          Inc(regParse); // Skip extra char ('?')
       end; { of case '*' }
     '+':
       begin
-        flagp := flag_Worst or flag_SpecStart or flag_HasWidth;
-        NonGreedyCh := (regparse + 1)^ = '?'; // ###0.940
-        NonGreedyOp := NonGreedyCh or not fCompModifiers.G;
-        // ###0.940
-        if (flags and flag_Simple) = 0 then
+        if (FlagTemp and FLAG_NOT_QUANTIFIABLE) <> 0 then begin
+          Error(reeNotQuantifiable);
+          exit;
+        end;
+        FlagParse := FLAG_WORST or FLAG_SPECSTART or (FlagTemp and FLAG_HASWIDTH) or FLAG_LOOP;
+        nextch := unaligned((regParse + 1)^);
+        PossessiveCh := nextch = '+';
+        if PossessiveCh then
         begin
-          if NonGreedyOp // ###0.940
-          then
-            EmitComplexBraces(1, MaxBracesArg, NonGreedyOp)
+          NonGreedyCh := False;
+          NonGreedyOp := False;
+        end
+        else
+        begin
+          NonGreedyCh := nextch = '?';
+          NonGreedyOp := NonGreedyCh or not fCompModifiers.G;
+        end;
+        if not NonGreedyCh then
+          FlagParse := FlagParse or FLAG_GREEDY;
+        if (FlagTemp and (FLAG_SIMPLE or FLAG_HASWIDTH)) <> (FLAG_SIMPLE or FLAG_HASWIDTH) then
+        begin
+          if NonGreedyOp or PossessiveCh or ((FlagTemp and FLAG_HASWIDTH) = 0) then
+            EmitComplexBraces(1, MaxBracesArg, NonGreedyOp, PossessiveCh)
           else
-          begin // Emit x+ as x(&|), where & means "self".
-            NextNode := EmitNode(OP_BRANCH); // Either
+          begin
+            // Too complex for OP_PLUS. Write loop using OP_BRANCH and OP_BACK.
+            // 1: loop-content
+            // 2: OP_BRANCH with 2 choices - to allow backtracking
+            // 2a: OP_BACK(1) to match the loop again (goto back, include another iteration of the branch in this choice)
+            // 2b: OP_NOTHING to exit, if the loop can match no more (branch 2a did not match)
+            NextNode := EmitBranch;
             Tail(Result, NextNode);
-            Tail(EmitNode(OP_BACK), Result); // loop back
-            Tail(NextNode, EmitNode(OP_BRANCH)); // or
-            Tail(Result, EmitNode(OP_NOTHING)); // nil.
+            Tail(EmitNode(OP_BACK), Result);
+            Tail(NextNode, EmitBranch);
+            Tail(Result, EmitNode(OP_NOTHING));
+            MaybeGuardBranchPiece(NextNode);
           end
         end
         else
         begin // Simple
-          if NonGreedyOp // ###0.940
-          then
-            TheOp := OP_PLUSNG
+          if PossessiveCh then
+            TheOp := OP_PLUS_POSS
+          else
+          if NonGreedyOp then
+            TheOp := OP_PLUS_NG
           else
             TheOp := OP_PLUS;
           InsertOperator(TheOp, Result, REOpSz + RENextOffSz);
         end;
-        if NonGreedyCh // ###0.940
-        then
-          Inc(regparse); // Skip extra char ('?')
+        if NonGreedyCh or PossessiveCh then
+          Inc(regParse); // Skip extra char ('?')
       end; { of case '+' }
     '?':
       begin
-        flagp := flag_Worst;
-        NonGreedyCh := (regparse + 1)^ = '?'; // ###0.940
-        NonGreedyOp := NonGreedyCh or not fCompModifiers.G;
-        // ###0.940
-        if NonGreedyOp then
-        begin // ###0.940  // We emit x?? as x{0,1}?
-          if (flags and flag_Simple) = 0 then
-            EmitComplexBraces(0, 1, NonGreedyOp)
+        FlagParse := FLAG_WORST;
+        nextch := unaligned((regParse + 1)^);
+        PossessiveCh := nextch = '+';
+        if PossessiveCh then
+        begin
+          NonGreedyCh := False;
+          NonGreedyOp := False;
+        end
+        else
+        begin
+          NonGreedyCh := nextch = '?';
+          NonGreedyOp := NonGreedyCh or not fCompModifiers.G;
+        end;
+        if not NonGreedyCh then
+          FlagParse := FlagParse or FLAG_GREEDY;
+        if NonGreedyOp or PossessiveCh then
+        begin // We emit x?? as x{0,1}?
+          if (FlagTemp and FLAG_SIMPLE) = 0 then
+          begin
+            EmitComplexBraces(0, 1, NonGreedyOp, PossessiveCh);
+          end
           else
-            EmitSimpleBraces(0, 1, NonGreedyOp);
+            EmitSimpleBraces(0, 1, NonGreedyOp, PossessiveCh);
         end
         else
         begin // greedy '?'
-          InsertOperator(OP_BRANCH, Result, REOpSz + RENextOffSz); // Either x
-          Tail(Result, EmitNode(OP_BRANCH)); // or
+          InsertOperator(OP_BRANCH, Result, REOpSz + RENextOffSz + REBranchArgSz); // Either x
+          Tail(Result, EmitBranch); // or
           NextNode := EmitNode(OP_NOTHING); // nil.
           Tail(Result, NextNode);
           OpTail(Result, NextNode);
+          MaybeGuardBranchPiece(Result);
         end;
-        if NonGreedyCh // ###0.940
-        then
-          Inc(regparse); // Skip extra char ('?')
+        if NonGreedyCh or PossessiveCh then
+          Inc(regParse); // Skip extra char ('?')
       end; { of case '?' }
     '{':
       begin
-        Inc(regparse);
-        p := regparse;
-        while IsDigitChar(regparse^) do // <min> MUST appear
-          Inc(regparse);
-        if (regparse^ <> '}') and (regparse^ <> ',') or (p = regparse) then
+        savedRegParse := regParse;
+        Inc(regParse);
+        if not ParseBraceMinMax(BracesMin, BracesMax) then
         begin
-          Error(reeIncorrectBraces);
+          regParse := savedRegParse;
           Exit;
         end;
-        BracesMin := ParseNumber(p, regparse - 1);
-        if regparse^ = ',' then
-        begin
-          Inc(regparse);
-          p := regparse;
-          while IsDigitChar(regparse^) do
-            Inc(regparse);
-          if regparse^ <> '}' then
-          begin
-            Error(reeIncorrectBraces);
-            Exit;
-          end;
-          if p = regparse then
-            Bracesmax := MaxBracesArg
-          else
-            Bracesmax := ParseNumber(p, regparse - 1);
-        end
-        else
-          Bracesmax := BracesMin; // {n} == {n,n}
-        if BracesMin > Bracesmax then
-        begin
-          Error(reeBracesMinParamGreaterMax);
-          Exit;
+        if (FlagTemp and FLAG_NOT_QUANTIFIABLE) <> 0 then begin
+          Error(reeNotQuantifiable);
+          exit;
         end;
         if BracesMin > 0 then
-          flagp := flag_Worst;
-        if Bracesmax > 0 then
-          flagp := flagp or flag_HasWidth or flag_SpecStart;
+          FlagParse := FLAG_WORST or (FlagTemp and FLAG_HASWIDTH);
+        if BracesMax > 0 then
+          FlagParse := FlagParse or FLAG_SPECSTART;
 
-        NonGreedyCh := (regparse + 1)^ = '?'; // ###0.940
-        NonGreedyOp := NonGreedyCh or not fCompModifiers.G;
-        // ###0.940
-        if (flags and flag_Simple) <> 0 then
-          EmitSimpleBraces(BracesMin, Bracesmax, NonGreedyOp)
+        nextch := unaligned((regParse + 1)^);
+        PossessiveCh := nextch = '+';
+        if PossessiveCh then
+        begin
+          NonGreedyCh := False;
+          NonGreedyOp := False;
+        end
         else
-          EmitComplexBraces(BracesMin, Bracesmax, NonGreedyOp);
-        if NonGreedyCh // ###0.940
-        then
-          Inc(regparse); // Skip extra char '?'
+        begin
+          NonGreedyCh := nextch = '?';
+          NonGreedyOp := NonGreedyCh or not fCompModifiers.G;
+        end;
+        if not NonGreedyCh then
+          FlagParse := FlagParse or FLAG_GREEDY;
+        if BracesMax >= 2 then
+          FlagParse := FlagParse or FLAG_LOOP;
+        if (FlagTemp and (FLAG_SIMPLE or FLAG_HASWIDTH)) = (FLAG_SIMPLE or FLAG_HASWIDTH) then
+          EmitSimpleBraces(BracesMin, BracesMax, NonGreedyOp, PossessiveCh)
+        else
+        begin
+          EmitComplexBraces(BracesMin, BracesMax, NonGreedyOp, PossessiveCh);
+        end;
+        if NonGreedyCh or PossessiveCh then
+          Inc(regParse); // Skip extra char '?'
       end; // of case '{'
     // else // here we can't be
   end; { of case op }
 
-  Inc(regparse);
-  op := regparse^;
-  if (op = '*') or (op = '+') or (op = '?') or (op = '{') then
-    Error(reeNestedSQP);
+  FlagParse := FlagParse or FlagTemp and (FLAG_LOOP or FLAG_GREEDY);
+  Inc(regParse);
+  op := regParse^;
+  if (op = '*') or (op = '+') or (op = '?') or
+     ( (op = '{') and not CheckBraceIsLiteral)
+  then
+    Error(reeNestedQuantif);
 end; { of function TRegExpr.ParsePiece
   -------------------------------------------------------------- }
 
-function TRegExpr.HexDig(Ch: REChar): integer;
+function TRegExpr.HexDig(Ch: REChar): Integer;
 begin
   case Ch of
     '0' .. '9':
@@ -2810,14 +3995,12 @@ begin
     'A' .. 'F':
       Result := Ord(Ch) - Ord('A') + 10;
     else
-      begin
-        Result := 0;
-        Error(reeBadHexDigit);
-      end;
-  end;
+      Result := 0;
+      Error(reeBadHexDigit);
+    end;
 end;
 
-function TRegExpr.UnQuoteChar(var APtr: PRegExprChar): REChar;
+function TRegExpr.UnQuoteChar(var APtr, AEnd: PRegExprChar): REChar;
 var
   Ch: REChar;
 begin
@@ -2836,8 +4019,9 @@ begin
       Result := #$1b; // \e => escape (ESC)
     'c':
       begin // \cK => code for Ctrl+K
+        Result := #0;
         Inc(APtr);
-        if APtr >= fRegexEnd then
+        if APtr >= AEnd then
           Error(reeNoLetterAfterBSlashC);
         Ch := APtr^;
         case Ch of
@@ -2853,16 +4037,16 @@ begin
       begin // \x: hex char
         Result := #0;
         Inc(APtr);
-        if APtr >= fRegexEnd then
+        if APtr >= AEnd then
         begin
           Error(reeNoHexCodeAfterBSlashX);
           Exit;
         end;
         if APtr^ = '{' then
-        begin // \x{nnnn} //###0.936
+        begin // \x{nnnn}
           repeat
             Inc(APtr);
-            if APtr >= fRegexEnd then
+            if APtr >= AEnd then
             begin
               Error(reeNoHexCodeAfterBSlashX);
               Exit;
@@ -2886,7 +4070,7 @@ begin
           Result := REChar(HexDig(APtr^));
           // HexDig will cause Error if bad hex digit found
           Inc(APtr);
-          if APtr >= fRegexEnd then
+          if APtr >= AEnd then
           begin
             Error(reeNoHexCodeAfterBSlashX);
             Exit;
@@ -2897,37 +4081,72 @@ begin
       end;
   else
     Result := APtr^;
+    if (Result <> '_') and IsWordChar(Result) then
+    begin
+      fLastErrorSymbol := Result;
+      Error(reeUnknownMetaSymbol);
+    end;
   end;
 end;
 
-function TRegExpr.ParseAtom(var flagp: integer): PRegExprChar;
+function TRegExpr.ParseAtom(var FlagParse: Integer): PRegExprChar;
 // the lowest level
 // Optimization:  gobbles an entire sequence of ordinary characters so that
 // it can turn them into a single node, which is smaller to store and
 // faster to run. Backslashed characters are exceptions, each becoming a
 // separate node; the code is simpler that way and it's not worth fixing.
 var
-  ret: PRegExprChar;
+  ret, ret2, regLookBehindOption: PRegExprChar;
   RangeBeg, RangeEnd: REChar;
-  CanBeRange: boolean;
+  CanBeRange: Boolean;
   AddrOfLen: PLongInt;
+  HasCaseSenseChars: boolean;
 
-  procedure EmitExactly(Ch: REChar); {$IFDEF InlineFuncs}inline;{$ENDIF}
+  function ParseNumber(var AParsePos: PRegExprChar; out ANumber: Integer): Boolean;
+  begin
+    Result := False;
+    ANumber := 0;
+    while (AParsePos^ >= '0') and (AParsePos^ <= '9') do
+    begin
+      if ANumber > (High(ANumber)-10) div 10 then
+        exit;
+      ANumber := ANumber * 10 + (Ord(AParsePos^) - Ord('0'));
+      inc(AParsePos);
+    end;
+    Result := True;
+  end;
+
+  procedure EmitExactly(Ch: REChar);
+  var
+    cs: Boolean;
   begin
     if fCompModifiers.I then
-      ret := EmitNode(OP_EXACTLYCI)
+      ret := EmitNode(OP_EXACTLY_CI)
     else
       ret := EmitNode(OP_EXACTLY);
     EmitInt(1);
-    EmitC(Ch);
-    flagp := flagp or flag_HasWidth or flag_Simple;
+    cs := False;
+    if fCompModifiers.I then begin
+      Ch := _UpperCase(Ch);
+      EmitC(Ch);
+      if Ch <> _LowerCase(Ch) then
+        cs := True;
+    end
+    else
+      EmitC(Ch);
+    if not cs then
+      unaligned(PREOp(ret)^) := OP_EXACTLY;
+    FlagParse := FlagParse or FLAG_HASWIDTH or FLAG_SIMPLE;
   end;
 
-  procedure EmitRangeChar(Ch: REChar; AStartOfRange: boolean); {$IFDEF InlineFuncs}inline;{$ENDIF}
+  procedure EmitRangeChar(Ch: REChar; AStartOfRange: Boolean);
   begin
     CanBeRange := AStartOfRange;
-    if fCompModifiers.I then
+    if fCompModifiers.I then begin
       Ch := _UpperCase(Ch);
+      if Ch <> _LowerCase(Ch) then
+        HasCaseSenseChars := True;
+    end;
     if AStartOfRange then
     begin
       AddrOfLen := nil;
@@ -2938,7 +4157,7 @@ var
       if AddrOfLen = nil then
       begin
         EmitC(OpKind_Char);
-        Pointer(AddrOfLen) := regcode;
+        Pointer(AddrOfLen) := regCode;
         EmitInt(0);
       end;
       Inc(AddrOfLen^);
@@ -2946,9 +4165,9 @@ var
     end;
   end;
 
-  procedure EmitRangePacked(ch1, ch2: REChar); {$IFDEF InlineFuncs}inline;{$ENDIF}
+  procedure EmitRangePacked(ch1, ch2: REChar);
   var
-    ChkIndex: integer;
+    ChkIndex: Integer;
   begin
     AddrOfLen := nil;
     CanBeRange := False;
@@ -2957,6 +4176,8 @@ var
     begin
       ch1 := _UpperCase(ch1);
       ch2 := _UpperCase(ch2);
+      if (Ch1 <> _LowerCase(Ch1)) or (Ch2 <> _LowerCase(Ch2)) then
+        HasCaseSenseChars := True;
     end;
 
     for ChkIndex := Low(CharCheckerInfos) to High(CharCheckerInfos) do
@@ -2973,93 +4194,130 @@ var
     EmitC(ch2);
   end;
 
+  {$IFDEF FastUnicodeData}
+  procedure EmitCategoryInCharClass(APositive: Boolean);
+  var
+    ch, ch2: REChar;
+  begin
+    AddrOfLen := nil;
+    CanBeRange := False;
+    Inc(regParse);
+    FindCategoryName(regParse, ch, ch2);
+    if APositive then
+      EmitC(OpKind_CategoryYes)
+    else
+      EmitC(OpKind_CategoryNo);
+    EmitC(ch);
+    EmitC(ch2);
+  end;
+  {$ENDIF}
+
 var
-  flags: integer;
-  Len: integer;
+  FlagTemp: Integer;
+  Len: Integer;
   SavedPtr: PRegExprChar;
   EnderChar, TempChar: REChar;
   DashForRange: Boolean;
+  GrpKind: TREGroupKind;
+  GrpName: RegExprString;
+  GrpIndex, ALen, RegGrpCountBefore, AMaxLen: integer;
+  NextCh: REChar;
+  op: TREOp;
+  SavedModifiers: TRegExprModifiers;
 begin
   Result := nil;
-  flags := 0;
-  flagp := flag_Worst;
+  FlagTemp := 0;
+  FlagParse := FLAG_WORST;
   AddrOfLen := nil;
+  GrpIndex := -1;
 
-  Inc(regparse);
-  case (regparse - 1)^ of
+  Inc(regParse);
+  case unaligned((regParse - 1)^) of
     '^':
-      if not fCompModifiers.M or
-        ((fLineSeparators = '') and not fLinePairedSeparatorAssigned) then
+     begin
+      FlagParse := FlagParse or FLAG_NOT_QUANTIFIABLE;
+      if not fCompModifiers.M
+        {$IFDEF UseLineSep} or (fLineSeparators = '') {$ENDIF} then
         ret := EmitNode(OP_BOL)
       else
-        ret := EmitNode(OP_BOLML);
+        ret := EmitNode(OP_BOL_ML);
+     end;
+
     '$':
-      if not fCompModifiers.M or
-        ((fLineSeparators = '') and not fLinePairedSeparatorAssigned) then
+     begin
+      FlagParse := FlagParse or FLAG_NOT_QUANTIFIABLE;
+      if not fCompModifiers.M
+        {$IFDEF UseLineSep} or (fLineSeparators = '') {$ENDIF} then
         ret := EmitNode(OP_EOL)
       else
-        ret := EmitNode(OP_EOLML);
+        ret := EmitNode(OP_EOL_ML);
+     end;
+
     '.':
+     begin
       if fCompModifiers.S then
       begin
         ret := EmitNode(OP_ANY);
-        flagp := flagp or flag_HasWidth or flag_Simple;
+        FlagParse := FlagParse or FLAG_HASWIDTH or FLAG_SIMPLE;
       end
       else
       begin // not /s, so emit [^:LineSeparators:]
-        ret := EmitNode(OP_ANYML);
-        flagp := flagp or flag_HasWidth; // not so simple ;)
+        ret := EmitNode(OP_ANY_ML);
+        FlagParse := FlagParse or FLAG_HASWIDTH; // not so simple ;)
       end;
+     end;
+
     '[':
       begin
-        if regparse^ = '^' then
+        HasCaseSenseChars := False;
+        if regParse^ = '^' then
         begin // Complement of range.
           if fCompModifiers.I then
-            ret := EmitNode(OP_ANYBUTCI)
+            ret := EmitNode(OP_ANYBUT_CI)
           else
             ret := EmitNode(OP_ANYBUT);
-          Inc(regparse);
+          Inc(regParse);
         end
         else if fCompModifiers.I then
-          ret := EmitNode(OP_ANYOFCI)
+          ret := EmitNode(OP_ANYOF_CI)
         else
           ret := EmitNode(OP_ANYOF);
 
         CanBeRange := False;
 
-        if regparse^ = ']' then
+        if regParse^ = ']' then
         begin
           // first ']' inside [] treated as simple char, no need to check '['
-          EmitRangeChar(regparse^, (regparse + 1)^ = '-');
-          Inc(regparse);
+          EmitRangeChar(regParse^, unaligned((regParse + 1)^) = '-');
+          Inc(regParse);
         end;
 
-        while (regparse < fRegexEnd) and (regparse^ <> ']') do
+        while (regParse < fRegexEnd) and (unaligned(regParse^) <> ']') do
         begin
           // last '-' inside [] treated as simple dash
-          if (regparse^ = '-') and
-            ((regparse + 1) < fRegexEnd) and
-            ((regparse + 1)^ = ']') then
+          if (unaligned(regParse^) = '-') and
+            ((regParse + 1) < fRegexEnd) and
+            (unaligned((regParse + 1)^) = ']') then
           begin
             EmitRangeChar('-', False);
-            Inc(regparse);
+            Inc(regParse);
             Break;
           end;
 
           // char '-' which (maybe) makes a range
-          if (regparse^ = '-') and ((regparse + 1) < fRegexEnd) and CanBeRange then
+          if (regParse^ = '-') and ((regParse + 1) < fRegexEnd) and CanBeRange then
           begin
-            Inc(regparse);
-            RangeEnd := regparse^;
+            Inc(regParse);
+            RangeEnd := unaligned(regParse^);
             if RangeEnd = EscChar then
             begin
-              if _IsMetaChar((regparse + 1)^) then
+              if _IsMetaChar(unaligned((regParse + 1)^)) then
               begin
                 Error(reeMetaCharAfterMinusInRange);
                 Exit;
               end;
-              Inc(regparse);
-              RangeEnd := UnQuoteChar(regparse);
+              Inc(regParse);
+              RangeEnd := UnQuoteChar(regParse, fRegexEnd);
             end;
 
             // special handling for Russian range a-YA, add 2 ranges: a-ya and A-YA
@@ -3078,24 +4336,24 @@ begin
               end;
               EmitRangePacked(RangeBeg, RangeEnd);
             end;
-            Inc(regparse);
+            Inc(regParse);
           end
           else
           begin
-            if regparse^ = EscChar then
+            if regParse^ = EscChar then
             begin
-              Inc(regparse);
-              if regparse >= fRegexEnd then
+              Inc(regParse);
+              if regParse >= fRegexEnd then
               begin
                 Error(reeParseAtomTrailingBackSlash);
                 Exit;
               end;
-              if _IsMetaChar(regparse^) then
+              if _IsMetaChar(regParse^) then
               begin
                 AddrOfLen := nil;
                 CanBeRange := False;
                 EmitC(OpKind_MetaClass);
-                case regparse^ of
+                case regParse^ of
                   'w':
                     EmitC(REChar(CheckerIndex_Word));
                   'W':
@@ -3116,18 +4374,28 @@ begin
                     EmitC(REChar(CheckerIndex_HorzSep));
                   'H':
                     EmitC(REChar(CheckerIndex_NotHorzSep));
+                  'R':
+                    EmitC(REChar(CheckerIndex_AnyLineBreak));                    
                   else
                     Error(reeBadOpcodeInCharClass);
                 end;
               end
               else
+              {$IFDEF FastUnicodeData}
+              if regParse^ = 'p' then
+                EmitCategoryInCharClass(True)
+              else
+              if regParse^ = 'P' then
+                EmitCategoryInCharClass(False)
+              else
+              {$ENDIF}
               begin
-                TempChar := UnQuoteChar(regparse);
+                TempChar := UnQuoteChar(regParse, fRegexEnd);
                 // False if '-' is last char in []
                 DashForRange :=
-                  (regparse + 2 < fRegexEnd) and
-                  ((regparse + 1)^ = '-') and
-                  ((regparse + 2)^ <> ']');
+                  (regParse + 2 < fRegexEnd) and
+                  (unaligned((regParse + 1)^) = '-') and
+                  (unaligned((regParse + 2)^) <> ']');
                 EmitRangeChar(TempChar, DashForRange);
               end;
             end
@@ -3135,240 +4403,632 @@ begin
             begin
               // False if '-' is last char in []
               DashForRange :=
-                (regparse + 2 < fRegexEnd) and
-                ((regparse + 1)^ = '-') and
-                ((regparse + 2)^ <> ']');
-              EmitRangeChar(regparse^, DashForRange);
+                (regParse + 2 < fRegexEnd) and
+                (unaligned((regParse + 1)^) = '-') and
+                (unaligned((regParse + 2)^) <> ']');
+              EmitRangeChar(regParse^, DashForRange);
             end;
-            Inc(regparse);
+            Inc(regParse);
           end;
         end; { of while }
         AddrOfLen := nil;
         CanBeRange := False;
         EmitC(OpKind_End);
-        if regparse^ <> ']' then
+        if fCompModifiers.I and not HasCaseSenseChars then begin
+          if unaligned(PREOp(ret)^) = OP_ANYBUT_CI then
+            unaligned(PREOp(ret)^) := OP_ANYBUT;
+          if unaligned(PREOp(ret)^) = OP_ANYOF_CI then
+            unaligned(PREOp(ret)^) := OP_ANYOF;
+        end;
+        if unaligned(regParse^) <> ']' then
         begin
           Error(reeUnmatchedSqBrackets);
           Exit;
         end;
-        Inc(regparse);
-        flagp := flagp or flag_HasWidth or flag_Simple;
+        Inc(regParse);
+        FlagParse := FlagParse or FLAG_HASWIDTH or FLAG_SIMPLE;
       end;
+
     '(':
       begin
-        if regparse^ = '?' then
+        GrpKind := gkNormalGroup;
+        GrpName := '';
+
+        // A: detect kind of expression in brackets
+        if regParse^ = '?' then
         begin
-          // check for non-capturing group: (?:text)
-          if (regparse + 1)^ = ':' then
-          begin
-            Inc(regparse, 2);
-            ret := ParseReg(1, flags);
-            if ret = nil then
-            begin
-              Result := nil;
-              Exit;
-            end;
-            flagp := flagp or flags and (flag_HasWidth or flag_SpecStart);
-          end
-          else
-            // check for extended Perl syntax : (?..)
-            if (regparse + 1)^ = '#' then
-            begin // (?#comment)
-              Inc(regparse, 2); // find closing ')'
-              while (regparse < fRegexEnd) and (regparse^ <> ')') do
-                Inc(regparse);
-              if regparse^ <> ')' then
+          NextCh := unaligned((regParse + 1)^);
+          case NextCh of
+            ':':
               begin
-                Error(reeUnclosedComment);
+                // non-capturing group: (?:regex)
+                GrpKind := gkNonCapturingGroup;
+                Inc(regParse, 2);
+              end;
+            '>':
+              begin
+                // atomic group: (?>regex)
+                GrpKind := gkAtomicGroup;
+                Inc(regParse, 2);
+              end;
+            'P':
+              begin
+                if (regParse + 4 >= fRegexEnd) then
+                  Error(reeNamedGroupBad);
+                case unaligned((regParse + 2)^) of
+                  '<':
+                    begin
+                      // named group: (?P<name>regex)
+                      GrpKind := gkNormalGroup;
+                      FindGroupName(regParse + 3, fRegexEnd, '>', GrpName);
+                      Inc(regParse, Length(GrpName) + 4);
+                    end;
+                  '=':
+                    begin
+                      // back-reference to named group: (?P=name)
+                      GrpKind := gkNamedGroupReference;
+                      FindGroupName(regParse + 3, fRegexEnd, ')', GrpName);
+                      Inc(regParse, Length(GrpName) + 4);
+                    end;
+                  '>':
+                    begin
+                      // subroutine call to named group: (?P>name)
+                      GrpKind := gkSubCall;
+                      FindGroupName(regParse + 3, fRegexEnd, ')', GrpName);
+                      Inc(regParse, Length(GrpName) + 4);
+                      if fSecondPass then begin
+                        GrpIndex := GrpNames.MatchIndexFromName(GrpName);
+                        if GrpIndex < 1 then
+                          Error(reeNamedGroupBadRef);
+                      end;    
+                    end;
+                  else
+                    Error(reeNamedGroupBad);
+                end;
+              end;
+            '<':
+              begin
+                // lookbehind: (?<=foo)bar
+                case unaligned((regParse + 2)^) of
+                  '=':
+                    begin
+                      if (regParse + 4 >= fRegexEnd) then
+                        Error(reeLookbehindBad);
+                      GrpKind := gkLookbehind;
+                      Inc(regParse, 3);
+                    end;
+                  '!':
+                    begin
+                      if (regParse + 4 >= fRegexEnd) then
+                        Error(reeLookbehindBad);
+                      GrpKind := gkLookbehindNeg;
+                      Inc(regParse, 3);
+                    end;
+                  'A'..'Z', 'a'..'z':
+                     begin
+                      // named group: (?<name>regex)
+                      if (regParse + 4 >= fRegexEnd) then
+                        Error(reeNamedGroupBad);
+                      GrpKind := gkNormalGroup;
+                      FindGroupName(regParse + 2, fRegexEnd, '>', GrpName);
+                      Inc(regParse, Length(GrpName) + 3);
+                    end;
+                  else
+                    Error(reeIncorrectSpecialBrackets);
+                end;
+              end;
+            '=', '!':
+              begin
+                // lookaheads: foo(?=bar) and foo(?!bar)
+                if (regParse + 3 >= fRegexEnd) then
+                  Error(reeLookaheadBad);
+                if NextCh = '=' then
+                begin
+                  GrpKind := gkLookahead;
+                end
+                else
+                begin
+                  GrpKind := gkLookaheadNeg;
+                end;
+                Inc(regParse, 2);
+              end;
+            '#':
+              begin
+                // (?#comment)
+                FlagParse := FlagParse or FLAG_NOT_QUANTIFIABLE;
+                GrpKind := gkComment;
+                Inc(regParse, 2);
+              end;
+            'a'..'z', '-':
+              begin
+                // modifiers string like (?mxr)
+                FlagParse := FlagParse or FLAG_NOT_QUANTIFIABLE;
+                GrpKind := gkModifierString;
+                Inc(regParse);
+              end;
+            'R', '0':
+              begin
+                // recursion (?R), (?0)
+                GrpKind := gkRecursion;
+                Inc(regParse, 2);
+                if regParse^ <> ')' then
+                  Error(reeBadRecursion);
+                Inc(regParse);
+              end;
+            '1'..'9':
+              begin
+                // subroutine call (?1)..(?99)
+                GrpKind := gkSubCall;
+                Inc(regParse, 1);
+                if not ParseNumber(regParse, GrpIndex) or (regParse^ <> ')') then
+                begin
+                  Error(reeBadRecursion);
+                  Exit;
+                end;
+                Inc(regParse, 1);
+                if fSecondPass and (GrpIndex > GrpCount) then
+                  Error(reeBadSubCall);
+              end;
+            '''':
+              begin
+                // named group: (?'name'regex)
+                if (regParse + 4 >= fRegexEnd) then
+                  Error(reeNamedGroupBad);
+                GrpKind := gkNormalGroup;
+                FindGroupName(regParse + 2, fRegexEnd, '''', GrpName);
+                Inc(regParse, Length(GrpName) + 3);
+              end;
+            '&':
+              begin
+                // subroutine call to named group: (?&name)
+                if (regParse + 2 >= fRegexEnd) then
+                  Error(reeBadSubCall);
+                GrpKind := gkSubCall;
+                FindGroupName(regParse + 2, fRegexEnd, ')', GrpName);
+                Inc(regParse, Length(GrpName) + 3);
+                if fSecondPass then begin
+                  GrpIndex := GrpNames.MatchIndexFromName(GrpName);
+                  if GrpIndex < 1 then
+                    Error(reeNamedGroupBadRef);
+                end;    
+              end;
+            else
+              Error(reeIncorrectSpecialBrackets);
+          end;
+        end;
+
+        // B: process found kind of brackets
+        case GrpKind of
+          gkNonCapturingGroup:
+            begin
+              ret := DoParseReg(True, False, FlagTemp, OP_NONE, OP_NONE);
+              if ret = nil then
+              begin
+                Result := nil;
                 Exit;
               end;
-              Inc(regparse); // skip ')'
+              FlagParse := FlagParse or FlagTemp and (FLAG_HASWIDTH or FLAG_SPECSTART or FLAG_LOOP or FLAG_GREEDY);
+            end;
+
+          gkNormalGroup,
+          gkAtomicGroup:
+            begin
+              // skip this block for one of passes, to not double groups count;
+              // must take first pass (we need GrpNames filled)
+              if (GrpKind = gkNormalGroup) then begin
+                Inc(ParsedGrpCount);
+                if fSecondPass then begin
+                  GrpIndexes[ParsedGrpCount] := regNumBrackets;
+                end
+                else
+                if (GrpName <> '') then                  
+                begin
+                  // first pass
+                  if GrpNames.MatchIndexFromName(GrpName) >= 0 then
+                    Error(reeNamedGroupDupName);
+                  GrpNames.Add(GrpName, ParsedGrpCount);
+                end;
+              end;
+
+              if GrpKind = gkAtomicGroup then
+                ret := DoParseReg(True, True, FlagTemp, OP_OPEN_ATOMIC, OP_CLOSE_ATOMIC)
+              else
+                ret := ParseReg(True, FlagTemp);
+              if ret = nil then
+              begin
+                Result := nil;
+                Exit;
+              end;
+              FlagParse := FlagParse or FlagTemp and (FLAG_HASWIDTH or FLAG_SPECSTART or FLAG_LOOP or FLAG_GREEDY);
+            end;
+            
+          gkLookahead,
+          gkLookaheadNeg:
+            begin
+              case GrpKind of
+                gkLookahead: ret := EmitNode(OP_LOOKAHEAD);
+                gkLookaheadNeg: ret := EmitNode(OP_LOOKAHEAD_NEG);
+              end;
+
+              Result := DoParseReg(True, False, FlagTemp, OP_NONE, OP_LOOKAHEAD_END);
+              if Result = nil then
+                Exit;
+
+              Tail(ret, regLast(Result));
+              FlagParse := FlagParse and not FLAG_HASWIDTH or FLAG_LOOKAROUND;
+            end;
+
+          gkLookbehind,
+          gkLookbehindNeg:
+            begin
+              case GrpKind of
+                gkLookbehind: ret := EmitNode(OP_LOOKBEHIND);
+                gkLookbehindNeg: ret := EmitNode(OP_LOOKBEHIND_NEG);
+              end;
+              regLookBehindOption := regCode;
+              if (regCode <> @regDummy) then
+                Inc(regCode, ReOpLookBehindOptionsSz)
+              else
+                Inc(regCodeSize, ReOpLookBehindOptionsSz);
+                
+              RegGrpCountBefore := ParsedGrpCount;
+              Result := DoParseReg(True, False, FlagTemp, OP_NONE, OP_LOOKBEHIND_END);
+              if Result = nil then
+                Exit;
+
+              Tail(ret, regLast(Result));
+
+              ret2 := Result;
+              if (regCode <> @regDummy) then begin
+                ALen := 0;
+                if IsPartFixedLength(ret2, op, ALen, AMaxLen, OP_LOOKBEHIND_END, nil, [flfSkipLookAround]) then
+                  PReOpLookBehindOptions(regLookBehindOption)^.IsGreedy := OPT_LOOKBEHIND_FIXED
+                else
+                if (ParsedGrpCount > RegGrpCountBefore) and (not FAllowUnsafeLookBehind) then
+                  Error(reeLookaroundNotSafe)
+                else
+                if (FlagTemp and (FLAG_GREEDY)) = (FLAG_GREEDY) then
+                  PReOpLookBehindOptions(regLookBehindOption)^.IsGreedy := OPT_LOOKBEHIND_GREEDY
+                else
+                  PReOpLookBehindOptions(regLookBehindOption)^.IsGreedy := OPT_LOOKBEHIND_NON_GREEDY;
+                PReOpLookBehindOptions(regLookBehindOption)^.MatchLenMin := ALen;
+                PReOpLookBehindOptions(regLookBehindOption)^.MatchLenMax := AMaxLen;
+              end;
+
+              FlagParse := FlagParse and not FLAG_HASWIDTH or FLAG_LOOKAROUND;
+            end;
+
+          gkNamedGroupReference:
+            begin
+              Len := GrpNames.MatchIndexFromName(GrpName);
+              if fSecondPass and (Len < 0) then
+                Error(reeNamedGroupBadRef);
+              ret := EmitGroupRef(Len, fCompModifiers.I);
+              FlagParse := FlagParse or FLAG_HASWIDTH or FLAG_SIMPLE;
+            end;
+
+          gkModifierString:
+            begin
+              SavedPtr := regParse;
+              while (regParse < fRegexEnd) and (regParse^ <> ')') and (regParse^ <> ':') do
+                Inc(regParse);
+              SavedModifiers := fCompModifiers;
+              if (regParse^ = ':') and ParseModifiers(SavedPtr, regParse - SavedPtr, fCompModifiers) then
+              begin
+                Inc(regParse); // skip ')'
+                ret := ParseReg(True, FlagTemp);
+                fCompModifiers := SavedModifiers;
+                if ret = nil then
+                begin
+                 Result := nil;                
+                 Exit;
+                end;
+                FlagParse := FlagParse or FlagTemp and (FLAG_HASWIDTH or FLAG_SPECSTART or FLAG_LOOP or FLAG_GREEDY);
+              end
+              else
+              if (regParse^ = ')') and ParseModifiers(SavedPtr, regParse - SavedPtr, fCompModifiers) then
+              begin
+              Inc(regParse); // skip ')'
               ret := EmitNode(OP_COMMENT); // comment
-            end
-            else
-            begin // modifiers ?
-              Inc(regparse); // skip '?'
-              SavedPtr := regparse;
-              while (regparse < fRegexEnd) and (regparse^ <> ')') do
-                Inc(regparse);
-              if (regparse^ <> ')') or
-                not ParseModifiers(SavedPtr, regparse - SavedPtr, fCompModifiers) then
+              end
+              else
               begin
                 Error(reeUnrecognizedModifier);
                 Exit;
               end;
-              Inc(regparse); // skip ')'
-              ret := EmitNode(OP_COMMENT); // comment
-              // Error (reeQPSBFollowsNothing);
-              // Exit;
             end;
-        end
-        else
-        begin
-          // normal (capturing) group
-          if fSecondPass then
-          // must skip this block for one of passes, to not double groups count
-            if GrpCount < NSUBEXP - 1 then
+
+          gkComment:
             begin
-              Inc(GrpCount);
-              GrpIndexes[GrpCount] := regnpar;
+              while (regParse < fRegexEnd) and (regParse^ <> ')') do
+                Inc(regParse);
+              if regParse^ <> ')' then
+              begin
+                Error(reeUnclosedComment);
+                Exit;
+              end;
+              Inc(regParse); // skip ')'
+              ret := EmitNode(OP_COMMENT); // comment
             end;
-          ret := ParseReg(1, flags);
-          if ret = nil then
-          begin
-            Result := nil;
-            Exit;
-          end;
-          flagp := flagp or flags and (flag_HasWidth or flag_SpecStart);
-        end;
+
+          gkRecursion:
+            begin
+              // set FLAG_HASWIDTH to allow compiling of such regex: b(?:m|(?R))*e
+              FlagParse := FlagParse or FLAG_HASWIDTH;
+              ret := EmitNode(OP_RECUR);
+            end;
+
+          gkSubCall:
+            begin
+              // set FLAG_HASWIDTH like for (?R)
+              FlagParse := FlagParse or FLAG_HASWIDTH;
+              ret := EmitNodeWithGroupIndex(OP_SUBCALL, GrpIndex);
+            end;
+        end; // case GrpKind of
       end;
+
     '|', ')':
       begin // Supposed to be caught earlier.
         Error(reeInternalUrp);
         Exit;
       end;
+
     '?', '+', '*':
       begin
-        Error(reeQPSBFollowsNothing);
+        Error(reeQuantifFollowsNothing);
         Exit;
       end;
+
     EscChar:
       begin
-        if regparse >= fRegexEnd then
+        if regParse >= fRegexEnd then
         begin
           Error(reeTrailingBackSlash);
           Exit;
         end;
-        case regparse^ of // r.e.extensions
+        case regParse^ of
           'b':
-            ret := EmitNode(OP_BOUND); // ###0.943
+            begin
+              FlagParse := FlagParse or FLAG_NOT_QUANTIFIABLE;
+              ret := EmitNode(OP_BOUND);
+            end;
           'B':
-            ret := EmitNode(OP_NOTBOUND); // ###0.943
+            begin
+              FlagParse := FlagParse or FLAG_NOT_QUANTIFIABLE;
+              ret := EmitNode(OP_NOTBOUND);
+            end;
           'A':
-            ret := EmitNode(OP_BOL); // ###0.941
+            begin
+              FlagParse := FlagParse or FLAG_NOT_QUANTIFIABLE;
+              ret := EmitNode(OP_BOL);
+            end;
+          'z':
+            begin
+              FlagParse := FlagParse or FLAG_NOT_QUANTIFIABLE;
+              ret := EmitNode(OP_EOL);
+            end;
           'Z':
-            ret := EmitNode(OP_EOL); // ###0.941
+            begin
+              FlagParse := FlagParse or FLAG_NOT_QUANTIFIABLE;
+              ret := EmitNode(OP_EOL2);
+            end;
+          'G':
+            begin
+              FlagParse := FlagParse or FLAG_NOT_QUANTIFIABLE;
+              ret := EmitNode(OP_CONTINUE_POS);
+            end;
           'd':
             begin // r.e.extension - any digit ('0' .. '9')
               ret := EmitNode(OP_ANYDIGIT);
-              flagp := flagp or flag_HasWidth or flag_Simple;
+              FlagParse := FlagParse or FLAG_HASWIDTH or FLAG_SIMPLE;
             end;
           'D':
             begin // r.e.extension - not digit ('0' .. '9')
               ret := EmitNode(OP_NOTDIGIT);
-              flagp := flagp or flag_HasWidth or flag_Simple;
+              FlagParse := FlagParse or FLAG_HASWIDTH or FLAG_SIMPLE;
             end;
           's':
             begin // r.e.extension - any space char
               ret := EmitNode(OP_ANYSPACE);
-              flagp := flagp or flag_HasWidth or flag_Simple;
+              FlagParse := FlagParse or FLAG_HASWIDTH or FLAG_SIMPLE;
             end;
           'S':
             begin // r.e.extension - not space char
               ret := EmitNode(OP_NOTSPACE);
-              flagp := flagp or flag_HasWidth or flag_Simple;
+              FlagParse := FlagParse or FLAG_HASWIDTH or FLAG_SIMPLE;
             end;
           'w':
             begin // r.e.extension - any english char / digit / '_'
               ret := EmitNode(OP_ANYLETTER);
-              flagp := flagp or flag_HasWidth or flag_Simple;
+              FlagParse := FlagParse or FLAG_HASWIDTH or FLAG_SIMPLE;
             end;
           'W':
             begin // r.e.extension - not english char / digit / '_'
               ret := EmitNode(OP_NOTLETTER);
-              flagp := flagp or flag_HasWidth or flag_Simple;
+              FlagParse := FlagParse or FLAG_HASWIDTH or FLAG_SIMPLE;
             end;
           'v':
             begin
               ret := EmitNode(OP_ANYVERTSEP);
-              flagp := flagp or flag_HasWidth or flag_Simple;
+              FlagParse := FlagParse or FLAG_HASWIDTH or FLAG_SIMPLE;
             end;
           'V':
             begin
               ret := EmitNode(OP_NOTVERTSEP);
-              flagp := flagp or flag_HasWidth or flag_Simple;
+              FlagParse := FlagParse or FLAG_HASWIDTH or FLAG_SIMPLE;
             end;
           'h':
             begin
               ret := EmitNode(OP_ANYHORZSEP);
-              flagp := flagp or flag_HasWidth or flag_Simple;
+              FlagParse := FlagParse or FLAG_HASWIDTH or FLAG_SIMPLE;
             end;
           'H':
             begin
               ret := EmitNode(OP_NOTHORZSEP);
-              flagp := flagp or flag_HasWidth or flag_Simple;
+              FlagParse := FlagParse or FLAG_HASWIDTH or FLAG_SIMPLE;
             end;
           '1' .. '9':
-            begin // ###0.936
-              if fCompModifiers.I then
-                ret := EmitNode(OP_BSUBEXPCI)
+            begin
+              if fSecondPass and (Ord(regParse^) - Ord('0') > GrpCount) then
+                Error(reeBadReference);
+              ret := EmitGroupRef(Ord(regParse^) - Ord('0'), fCompModifiers.I);
+              FlagParse := FlagParse or FLAG_HASWIDTH or FLAG_SIMPLE;
+            end;
+          'g':
+            begin
+              case unaligned((regParse + 1)^) of
+                '<', '''':
+                  begin
+                    // subroutine call to named group
+                    case unaligned((regParse + 1)^) of
+                      '<':  FindGroupName(regParse + 2, fRegexEnd, '>', GrpName);
+                      '''': FindGroupName(regParse + 2, fRegexEnd, '''', GrpName);
+                    end;
+                    Inc(regParse, Length(GrpName) + 2);
+                    GrpIndex := GrpNames.MatchIndexFromName(GrpName);
+                    if fSecondPass and (GrpIndex < 1) then
+                      Error(reeNamedGroupBadRef);
+                    ret := EmitNodeWithGroupIndex(OP_SUBCALL, GrpIndex);
+                    FlagParse := FlagParse or FLAG_HASWIDTH;
+                  end;
+                '{':
+                  begin
+                    // back-reference to named group
+                    FindGroupName(regParse + 2, fRegexEnd, '}', GrpName);
+                    Inc(regParse, Length(GrpName) + 2);
+                    GrpIndex := GrpNames.MatchIndexFromName(GrpName);
+                    if fSecondPass and  (GrpIndex < 1) then
+                      Error(reeNamedGroupBadRef);
+                    ret := EmitGroupRef(GrpIndex, fCompModifiers.I);
+                    FlagParse := FlagParse or FLAG_HASWIDTH or FLAG_SIMPLE;
+                  end;
+                '0'..'9':
+                  begin
+                    inc(regParse);
+                    if not ParseNumber(regParse, GrpIndex) then begin
+                      Error(reeBadReference);
+                      Exit;
+                    end;
+                    dec(regParse);
+                    if GrpIndex = 0 then
+                      Error(reeBadReference);
+                    if fSecondPass and (GrpIndex > GrpCount) then
+                      Error(reeBadReference);
+                    ret := EmitGroupRef(GrpIndex, fCompModifiers.I);
+                    FlagParse := FlagParse or FLAG_HASWIDTH or FLAG_SIMPLE;
+                  end;
               else
-                ret := EmitNode(OP_BSUBEXP);
-              EmitC(REChar(Ord(regparse^) - Ord('0')));
-              flagp := flagp or flag_HasWidth or flag_Simple;
+                Error(reeBadReference);
+              end;
+            end;
+          'k':
+            begin
+              // back-reference to named group
+              case unaligned((regParse + 1)^) of
+                '<':
+                  FindGroupName(regParse + 2, fRegexEnd, '>', GrpName);
+                '''':
+                  FindGroupName(regParse + 2, fRegexEnd, '''', GrpName);
+                '{':
+                  FindGroupName(regParse + 2, fRegexEnd, '}', GrpName);
+              else
+                Error(reeBadReference);
+              end;
+              Inc(regParse, Length(GrpName) + 2);
+              GrpIndex := GrpNames.MatchIndexFromName(GrpName);
+              if fSecondPass and (GrpIndex < 1) then
+                Error(reeNamedGroupBadRef);
+              ret := EmitGroupRef(GrpIndex, fCompModifiers.I);
+              FlagParse := FlagParse or FLAG_HASWIDTH or FLAG_SIMPLE;
+            end;
+          'K':
+            begin
+              ret := EmitNode(OP_RESET_MATCHPOS);
+              FlagParse := FlagParse or FLAG_NOT_QUANTIFIABLE;
+            end;
+          {$IFDEF FastUnicodeData}
+          'p':
+            begin
+              ret := EmitCategoryMain(True);
+              FlagParse := FlagParse or FLAG_HASWIDTH or FLAG_SIMPLE;
+            end;
+          'P':
+            begin
+              ret := EmitCategoryMain(False);
+              FlagParse := FlagParse or FLAG_HASWIDTH or FLAG_SIMPLE;
+            end;
+          {$ENDIF}
+          'R':
+            begin
+              ret := EmitNode(OP_ANYLINEBREAK);
+              FlagParse := FlagParse or FLAG_HASWIDTH or FLAG_SIMPLE;
             end;
         else
-          EmitExactly(UnQuoteChar(regparse));
+          EmitExactly(UnQuoteChar(regParse, fRegexEnd));
         end; { of case }
-        Inc(regparse);
+        Inc(regParse);
       end;
+
   else
     begin
-      Dec(regparse);
+      Dec(regParse);
       if fCompModifiers.X and // check for eXtended syntax
-        ((regparse^ = '#') or IsIgnoredChar(regparse^)) then
-      begin // ###0.941 \x
-        if regparse^ = '#' then
+        ((regParse^ = '#') or IsIgnoredChar(regParse^)) then
+      begin // \x
+        if regParse^ = '#' then
         begin // Skip eXtended comment
           // find comment terminator (group of \n and/or \r)
-          while (regparse < fRegexEnd) and (regparse^ <> #$d) and
-            (regparse^ <> #$a) do
-            Inc(regparse);
-          while (regparse^ = #$d) or (regparse^ = #$a)
+          while (regParse < fRegexEnd) and (regParse^ <> #$d) and
+            (regParse^ <> #$a) do
+            Inc(regParse);
+          while (regParse^ = #$d) or (regParse^ = #$a)
           // skip comment terminator
             do
-            Inc(regparse);
+            Inc(regParse);
           // attempt to support different type of line separators
         end
         else
         begin // Skip the blanks!
-          while IsIgnoredChar(regparse^) do
-            Inc(regparse);
+          while IsIgnoredChar(regParse^) do
+            Inc(regParse);
         end;
         ret := EmitNode(OP_COMMENT); // comment
       end
       else
       begin
-        Len := FindSkippedMetaLen(regparse, fRegexEnd);
+        Len := FindSkippedMetaLen(regParse, fRegexEnd);
         if Len <= 0 then
-          if regparse^ <> '{' then
+          if regParse^ <> '{' then
           begin
             Error(reeRarseAtomInternalDisaster);
             Exit;
           end
           else
-            Len := FindSkippedMetaLen(regparse + 1, fRegexEnd) + 1;
+            Len := FindSkippedMetaLen(regParse + 1, fRegexEnd) + 1;
             // bad {n,m} - compile as EXACTLY
-        EnderChar := (regparse + Len)^;
+        EnderChar := unaligned((regParse + Len)^);
         if (Len > 1) and ((EnderChar = '*') or (EnderChar = '+') or (EnderChar = '?') or (EnderChar = '{')) then
           Dec(Len); // back off clear of ?+*{ operand.
-        flagp := flagp or flag_HasWidth;
+        FlagParse := FlagParse or FLAG_HASWIDTH;
         if Len = 1 then
-          flagp := flagp or flag_Simple;
+          FlagParse := FlagParse or FLAG_SIMPLE;
         if fCompModifiers.I then
-          ret := EmitNode(OP_EXACTLYCI)
+          ret := EmitNode(OP_EXACTLY_CI)
         else
           ret := EmitNode(OP_EXACTLY);
         EmitInt(0);
-        while (Len > 0) and ((not fCompModifiers.X) or (regparse^ <> '#')) do
+        while (Len > 0) and ((not fCompModifiers.X) or (regParse^ <> '#')) do
         begin
-          if not fCompModifiers.X or not IsIgnoredChar(regparse^) then
+          if not fCompModifiers.X or not IsIgnoredChar(regParse^) then
           begin
-            EmitC(regparse^);
-            if regcode <> @regdummy then
-              Inc(regExactlyLen^);
+            if fCompModifiers.I then
+              EmitC(_UpperCase(unaligned(regParse^)))
+            else
+              EmitC(unaligned(regParse^));
+            if regCode <> @regDummy then
+              Inc(unaligned(regExactlyLen^));
           end;
-          Inc(regparse);
+          Inc(regParse);
           Dec(Len);
         end;
       end; { of if not comment }
@@ -3382,9 +5042,9 @@ end; { of function TRegExpr.ParseAtom
 function TRegExpr.GetCompilerErrorPos: PtrInt;
 begin
   Result := 0;
-  if (regexpBegin = nil) or (regparse = nil) then
+  if (fRegexStart = nil) or (regParse = nil) then
     Exit; // not in compiling mode ?
-  Result := regparse - regexpBegin;
+  Result := regParse - fRegexStart;
 end; { of function TRegExpr.GetCompilerErrorPos
   -------------------------------------------------------------- }
 
@@ -3392,36 +5052,68 @@ end; { of function TRegExpr.GetCompilerErrorPos
 { ===================== Matching section ====================== }
 { ============================================================= }
 
-function TRegExpr.regrepeat(p: PRegExprChar; AMax: integer): integer;
+procedure TRegExpr.FindGroupName(APtr, AEndPtr: PRegExprChar; AEndChar: REChar; var AName: RegExprString);
+// check that group name is valid identifier, started from non-digit
+// this is to be like in Python regex
+var
+  P: PRegExprChar;
+begin
+  P := APtr;
+  if IsDigitChar(P^) or not IsWordChar(P^) then
+    Error(reeNamedGroupBadName);
+
+  repeat
+    if P >= AEndPtr then
+      Error(reeNamedGroupBad);
+    if P^ = AEndChar then
+      Break;
+    if not (IsWordChar(P^) or (P^ = '_')) then
+      Error(reeNamedGroupBadName);
+    Inc(P);
+  until False;
+
+  SetString(AName, APtr, P-APtr);
+end;
+
+function TRegExpr.FindRepeated(p: PRegExprChar; AMax: Integer): Integer;
 // repeatedly match something simple, report how many
+// p: points to current opcode
 var
   scan: PRegExprChar;
   opnd: PRegExprChar;
   TheMax: PtrInt; // PtrInt, gets diff of 2 pointers
-  //NLen: integer;
-  InvChar: REChar; // ###0.931
-  GrpStart, GrpEnd: PRegExprChar; // ###0.936
-  ArrayIndex: integer;
+  InvChar: REChar;
+  CurStart, CurEnd: PRegExprChar;
+  ArrayIndex: Integer;
+  {$IFDEF UnicodeEx}
+  i: Integer;
+  {$ENDIF}
 begin
   Result := 0;
-  scan := reginput;
-  opnd := p + REOpSz + RENextOffSz; // OPERAND
+  scan := regInput; // points into InputString
+  opnd := p + REOpSz + RENextOffSz; // points to operand of opcode (after OP_nnn code)
   TheMax := fInputEnd - scan;
   if TheMax > AMax then
     TheMax := AMax;
-  case PREOp(p)^ of
+  case unaligned(PREOp(p)^) of
     OP_ANY:
       begin
-        // note - OP_ANYML cannot be proceeded in regrepeat because can skip
+        // note - OP_ANY_ML cannot be proceeded in FindRepeated because can skip
         // more than one char at once
+        {$IFDEF UnicodeEx}
+        for i := 1 to TheMax do
+          IncUnicode2(scan, Result);
+        {$ELSE}
         Result := TheMax;
         Inc(scan, Result);
+        {$ENDIF}
       end;
+
     OP_EXACTLY:
       begin // in opnd can be only ONE char !!!
         {
         // Alexey: commented because of https://github.com/andgineer/TRegExpr/issues/145
-        NLen := PLongInt(opnd)^;
+        NLen := unaligned(PLongInt(opnd)^);
         if TheMax > NLen then
           TheMax := NLen;
         }
@@ -3432,23 +5124,24 @@ begin
           Inc(scan);
         end;
       end;
-    OP_EXACTLYCI:
+
+    OP_EXACTLY_CI:
       begin // in opnd can be only ONE char !!!
         {
         // Alexey: commented because of https://github.com/andgineer/TRegExpr/issues/145
-        NLen := PLongInt(opnd)^;
+        NLen := unaligned(PLongInt(opnd)^);
         if TheMax > NLen then
           TheMax := NLen;
         }
         Inc(opnd, RENumberSz);
         while (Result < TheMax) and (opnd^ = scan^) do
-        begin // prevent unneeded InvertCase //###0.931
+        begin // prevent unneeded InvertCase
           Inc(Result);
           Inc(scan);
         end;
         if Result < TheMax then
-        begin // ###0.931
-          InvChar := InvertCase(opnd^); // store in register
+        begin
+          InvChar := _LowerCase(opnd^); // store in register
           while (Result < TheMax) and ((opnd^ = scan^) or (InvChar = scan^)) do
           begin
             Inc(Result);
@@ -3456,20 +5149,21 @@ begin
           end;
         end;
       end;
+
     OP_BSUBEXP:
-      begin // ###0.936
-        ArrayIndex := GrpIndexes[Ord(opnd^)];
+      begin
+        ArrayIndex := GrpIndexes[unaligned(PReGroupIndex(opnd)^)];
         if ArrayIndex < 0 then
           Exit;
-        GrpStart := startp[ArrayIndex];
-        if GrpStart = nil then
+        CurStart := GrpBounds[regRecursion].GrpStart[ArrayIndex];
+        if CurStart = nil then
           Exit;
-        GrpEnd := endp[ArrayIndex];
-        if GrpEnd = nil then
+        CurEnd := GrpBounds[regRecursion].GrpEnd[ArrayIndex];
+        if CurEnd = nil then
           Exit;
         repeat
-          opnd := GrpStart;
-          while opnd < GrpEnd do
+          opnd := CurStart;
+          while opnd < CurEnd do
           begin
             if (scan >= fInputEnd) or (scan^ <> opnd^) then
               Exit;
@@ -3477,23 +5171,24 @@ begin
             Inc(opnd);
           end;
           Inc(Result);
-          reginput := scan;
+          regInput := scan;
         until Result >= AMax;
       end;
-    OP_BSUBEXPCI:
-      begin // ###0.936
-        ArrayIndex := GrpIndexes[Ord(opnd^)];
+
+    OP_BSUBEXP_CI:
+      begin
+        ArrayIndex := GrpIndexes[unaligned(PReGroupIndex(opnd)^)];
         if ArrayIndex < 0 then
           Exit;
-        GrpStart := startp[ArrayIndex];
-        if GrpStart = nil then
+        CurStart := GrpBounds[regRecursion].GrpStart[ArrayIndex];
+        if CurStart = nil then
           Exit;
-        GrpEnd := endp[ArrayIndex];
-        if GrpEnd = nil then
+        CurEnd := GrpBounds[regRecursion].GrpEnd[ArrayIndex];
+        if CurEnd = nil then
           Exit;
         repeat
-          opnd := GrpStart;
-          while opnd < GrpEnd do
+          opnd := CurStart;
+          while opnd < CurEnd do
           begin
             if (scan >= fInputEnd) or
               ((scan^ <> opnd^) and (scan^ <> InvertCase(opnd^))) then
@@ -3502,123 +5197,340 @@ begin
             Inc(opnd);
           end;
           Inc(Result);
-          reginput := scan;
+          regInput := scan;
         until Result >= AMax;
       end;
+
     OP_ANYDIGIT:
       while (Result < TheMax) and IsDigitChar(scan^) do
       begin
         Inc(Result);
         Inc(scan);
       end;
+
     OP_NOTDIGIT:
+      {$IFDEF UNICODEEX}
+      begin
+        i := 0;
+        while (i < TheMax) and not IsDigitChar(scan^) do
+        begin
+          Inc(i);
+          IncUnicode2(scan, Result);
+        end;
+      end;
+      {$ELSE}
       while (Result < TheMax) and not IsDigitChar(scan^) do
       begin
         Inc(Result);
         Inc(scan);
       end;
+      {$ENDIF}
+
     OP_ANYLETTER:
-      while (Result < TheMax) and IsWordChar(scan^) do // ###0.940
+      while (Result < TheMax) and IsWordChar(scan^) do
       begin
         Inc(Result);
         Inc(scan);
       end;
+
     OP_NOTLETTER:
-      while (Result < TheMax) and not IsWordChar(scan^) do // ###0.940
+      {$IFDEF UNICODEEX}
+      begin
+        i := 0;
+        while (i < TheMax) and not IsWordChar(scan^) do
+        begin
+          Inc(i);
+          IncUnicode2(scan, Result);
+        end;
+      end;
+      {$ELSE}
+      while (Result < TheMax) and not IsWordChar(scan^) do
       begin
         Inc(Result);
         Inc(scan);
       end;
+      {$ENDIF}
+
     OP_ANYSPACE:
       while (Result < TheMax) and IsSpaceChar(scan^) do
       begin
         Inc(Result);
         Inc(scan);
       end;
+
     OP_NOTSPACE:
+      {$IFDEF UNICODEEX}
+      begin
+        i := 0;
+        while (i < TheMax) and not IsSpaceChar(scan^) do
+        begin
+          Inc(i);
+          IncUnicode2(scan, Result);
+        end;
+      end;
+      {$ELSE}
       while (Result < TheMax) and not IsSpaceChar(scan^) do
       begin
         Inc(Result);
         Inc(scan);
       end;
+      {$ENDIF}
+
     OP_ANYVERTSEP:
-      while (Result < TheMax) and IsLineSeparator(scan^) do
+      while (Result < TheMax) and IsVertLineSeparator(scan^) do
       begin
         Inc(Result);
         Inc(scan);
       end;
+
     OP_NOTVERTSEP:
-      while (Result < TheMax) and not IsLineSeparator(scan^) do
+      {$IFDEF UNICODEEX}
+      begin
+        i := 0;
+        while (i < TheMax) and not IsVertLineSeparator(scan^) do
+        begin
+          Inc(i);
+          IncUnicode2(scan, Result);
+        end;
+      end;
+      {$ELSE}
+      while (Result < TheMax) and not IsVertLineSeparator(scan^) do
       begin
         Inc(Result);
         Inc(scan);
       end;
+      {$ENDIF}
+
     OP_ANYHORZSEP:
       while (Result < TheMax) and IsHorzSeparator(scan^) do
       begin
         Inc(Result);
         Inc(scan);
       end;
+
     OP_NOTHORZSEP:
+      {$IFDEF UNICODEEX}
+      begin
+        i := 0;
+        while (i < TheMax) and not IsHorzSeparator(scan^) do
+        begin
+          Inc(i);
+          IncUnicode2(scan, Result);
+        end;
+      end;
+      {$ELSE}
       while (Result < TheMax) and not IsHorzSeparator(scan^) do
       begin
         Inc(Result);
         Inc(scan);
       end;
+      {$ENDIF}
+
     OP_ANYOF:
+      {$IFDEF UNICODEEX}
+      begin
+        i := 0;
+        while (i < TheMax) and FindInCharClass(opnd, scan^, False) do
+        begin
+          Inc(i);
+          IncUnicode2(scan, Result);
+        end;
+      end;
+      {$ELSE}
       while (Result < TheMax) and FindInCharClass(opnd, scan^, False) do
       begin
         Inc(Result);
         Inc(scan);
       end;
+      {$ENDIF}
+
     OP_ANYBUT:
+      {$IFDEF UNICODEEX}
+      begin
+        i := 0;
+        while (i < TheMax) and not FindInCharClass(opnd, scan^, False) do
+        begin
+          Inc(i);
+          IncUnicode2(scan, Result);
+        end;
+      end;
+      {$ELSE}
       while (Result < TheMax) and not FindInCharClass(opnd, scan^, False) do
       begin
         Inc(Result);
         Inc(scan);
       end;
-    OP_ANYOFCI:
+      {$ENDIF}
+
+    OP_ANYOF_CI:
+      {$IFDEF UNICODEEX}
+      begin
+        i := 0;
+        while (i < TheMax) and FindInCharClass(opnd, scan^, True) do
+        begin
+          Inc(i);
+          IncUnicode2(scan, Result);
+        end;
+      end;
+      {$ELSE}
       while (Result < TheMax) and FindInCharClass(opnd, scan^, True) do
       begin
         Inc(Result);
         Inc(scan);
       end;
-    OP_ANYBUTCI:
+      {$ENDIF}
+
+    OP_ANYBUT_CI:
+      {$IFDEF UNICODEEX}
+      begin
+        i := 0;
+        while (i < TheMax) and not FindInCharClass(opnd, scan^, True) do
+        begin
+          Inc(i);
+          IncUnicode2(scan, Result);
+        end;
+      end;
+      {$ELSE}
       while (Result < TheMax) and not FindInCharClass(opnd, scan^, True) do
       begin
         Inc(Result);
         Inc(scan);
       end;
+      {$ENDIF}
+
+    {$IFDEF FastUnicodeData}
+    OP_ANYCATEGORY:
+      {$IFDEF UNICODEEX}
+      begin
+        i := 0;
+        while (i < TheMax) and MatchOneCharCategory(opnd, scan) do
+        begin
+          Inc(i);
+          IncUnicode2(scan, Result);
+        end;
+      end;
+      {$ELSE}
+      while (Result < TheMax) and MatchOneCharCategory(opnd, scan) do
+      begin
+        Inc(Result);
+        Inc(scan);
+      end;
+      {$ENDIF}
+
+    OP_NOTCATEGORY:
+      {$IFDEF UNICODEEX}
+      begin
+        i := 0;
+        while (i < TheMax) and not MatchOneCharCategory(opnd, scan) do
+        begin
+          Inc(i);
+          IncUnicode2(scan, Result);
+        end;
+      end;
+      {$ELSE}
+      while (Result < TheMax) and not MatchOneCharCategory(opnd, scan) do
+      begin
+        Inc(Result);
+        Inc(scan);
+      end;
+      {$ENDIF}
+    {$ENDIF}
+    
+    OP_ANYLINEBREAK:
+      while (Result < TheMax) and IsAnyLineBreak(scan^) do
+      begin
+        Inc(Result);
+        Inc(scan);
+      end;
+
   else
-    begin // Oh dear. Called inappropriately.
-      Result := 0; // Best compromise.
+      Result := 0;
       Error(reeRegRepeatCalledInappropriately);
       Exit;
-    end;
   end; { of case }
-  reginput := scan;
-end; { of function TRegExpr.regrepeat
+  regInput := scan;
+end; { of function TRegExpr.FindRepeated
   -------------------------------------------------------------- }
 
-function TRegExpr.regnext(p: PRegExprChar): PRegExprChar;
+function TRegExpr.regNext(p: PRegExprChar): PRegExprChar;
 // dig the "next" pointer out of a node
 var
   offset: TRENextOff;
 begin
-  if p = @regdummy then
+  if p = @regDummy then
   begin
     Result := nil;
     Exit;
   end;
-  offset := PRENextOff(AlignToPtr(p + REOpSz))^; // ###0.933 inlined NEXT
+  offset := unaligned(PRENextOff(AlignToPtr(p + REOpSz))^);
   if offset = 0 then
     Result := nil
   else
     Result := p + offset;
-end; { of function TRegExpr.regnext
-  -------------------------------------------------------------- }
+end;
 
-function TRegExpr.MatchPrim(prog: PRegExprChar): boolean;
+function TRegExpr.regNextQuick(p: PRegExprChar): PRegExprChar; {$IFDEF FPC}inline;{$ENDIF}
+var
+  offset: TRENextOff;
+begin
+  // The inlined version is never called in the first pass.
+  Assert(fSecondPass); // fSecondPass will also be true in MatchPrim.
+  offset := unaligned(PRENextOff(AlignToPtr(p + REOpSz))^);
+  {$IFDEF WITH_REGEX_ASSERT}
+  if offset = 0 then
+    Result := nil
+  else
+  begin
+  {$ENDIF}
+    Result := p + offset;
+  {$IFDEF WITH_REGEX_ASSERT}
+    assert((Result >= programm) and (Result < programm + regCodeSize * SizeOf(REChar)));
+  end;
+  {$ENDIF}
+end;
+
+function TRegExpr.regLast(p: PRegExprChar): PRegExprChar;
+var
+  temp: PRegExprChar;
+begin
+  Result := p;
+  if p = @regDummy then
+    Exit;
+  // Find last node.
+  repeat
+    temp := regNext(Result);
+    if temp = nil then
+      Break;
+    Result := temp;
+  until False;
+end;
+
+type
+  TRegExprMatchPrimLocals =   record
+    case TREOp of
+      {$IFDEF ComplexBraces}
+      OP_LOOPENTRY: (
+        LoopInfo: TOpLoopInfo;
+      );
+      OP_LOOP: ( // and OP_LOOP_NG
+        LoopInfoListPtr: POpLoopInfo;
+      );
+      {$ENDIF}
+      OP_LOOKAHEAD, OP_LOOKBEHIND: (
+        IsNegativeLook: Boolean;
+        IsGreedy: REChar;
+        LookAroundInfo: TRegExprLookAroundInfo;
+        InpStart: PRegExprChar; // only OP_LOOKBEHIND
+      );
+      OP_LOOKAHEAD_END, OP_LOOKBEHIND_END: (
+        LookAroundInfoPtr: PRegExprLookAroundInfo;
+      );
+      OP_SUBCALL: (
+        savedCurrentSubCalled: Integer;
+      );
+  end;
+
+function TRegExpr.MatchPrim(prog: PRegExprChar): Boolean;
 // recursively matching routine
 // Conceptually the strategy is simple:  check to see whether the current
 // node matches, call self recursively to see whether the rest matches,
@@ -3626,197 +5538,280 @@ function TRegExpr.MatchPrim(prog: PRegExprChar): boolean;
 // recursion, in particular by going through "ordinary" nodes (that don't
 // need to know whether the rest of the match failed) by a loop instead of
 // by recursion.
+
 var
-  scan: PRegExprChar; // Current node.
-  next: PRegExprChar; // Next node.
+  scan: PRegExprChar; // current node
+  next: PRegExprChar; // next node
   Len: PtrInt;
-  opnd: PRegExprChar;
-  no: integer;
+  opnd, opGrpEnd: PRegExprChar;
+  no: Integer;
   save: PRegExprChar;
   nextch: REChar;
-  BracesMin, Bracesmax: integer;
-  // we use integer instead of TREBracesArg for better support */+
-  {$IFDEF ComplexBraces}
-  SavedLoopStack: TRegExprLoopStack; // :(( very bad for recursion
-  SavedLoopStackIdx: integer; // ###0.925
-  {$ENDIF}
-  bound1, bound2: boolean;
+  BracesMin, BracesMax: Integer;
+  // we use integer instead of TREBracesArg to better support */+
+  bound1, bound2: Boolean;
+  Local: TRegExprMatchPrimLocals;
 begin
   Result := False;
-  {$IFDEF ComplexBraces}
-  SavedLoopStack:=Default(TRegExprLoopStack);
-  SavedLoopStackIdx:=0;
+  {$IFDEF RegExpWithStackOverflowCheck_DecStack_Frame}
+  if get_frame < StackLimit then begin
+    error(reeLoopStackExceeded);
+    exit;
+  end;
   {$ENDIF}
-  scan := prog;
-  while scan <> nil do
-  begin
-    Len := PRENextOff(AlignToPtr(scan + 1))^; // ###0.932 inlined regnext
-    if Len = 0 then
-      next := nil
-    else
-      next := scan + Len;
 
-    case scan^ of
-      OP_NOTBOUND,
+
+  {
+  // Alexey: not sure it's ok for long searches in big texts, so disabled
+  if regNestedCalls > MaxRegexBackTracking then
+    Exit;
+  Inc(regNestedCalls);
+  }
+
+  scan := prog;
+  while True do
+  begin
+    Assert(scan <> nil);
+    next := regNextQuick(scan);
+
+    case unaligned(scan^) of
       OP_BOUND:
         begin
-          bound1 := (reginput = fInputStart) or not IsWordChar((reginput - 1)^);
-          bound2 := (reginput = fInputEnd) or not IsWordChar(reginput^);
-          if (scan^ = OP_BOUND) xor (bound1 <> bound2) then
+          bound1 := (regInput = fInputStart) or not IsWordChar((regInput - 1)^);
+          bound2 := (regInput >= fInputEnd) or not IsWordChar(regInput^);
+          if bound1 = bound2 then
             Exit;
         end;
+
+      OP_NOTBOUND:
+        begin
+          bound1 := (regInput = fInputStart) or not IsWordChar((regInput - 1)^);
+          bound2 := (regInput >= fInputEnd) or not IsWordChar(regInput^);
+          if bound1 <> bound2 then
+            Exit;
+        end;
+
       OP_BOL:
         begin
-          if reginput <> fInputStart then
+          if regInput <> fInputStart then
             Exit;
         end;
+
+      OP_CONTINUE_POS:
+        begin
+          if regInput <> fInputContinue then
+            Exit;
+        end;
+
+      OP_RESET_MATCHPOS:
+        begin
+          save := GrpBounds[0].GrpStart[0];
+          GrpBounds[0].GrpStart[0] := regInput;
+          Result := MatchPrim(next);
+          if not Result then
+            GrpBounds[0].GrpStart[0] := save;
+          exit;
+        end;
+
       OP_EOL:
         begin
-          if reginput < fInputEnd then
+          // \z matches at the very end
+          if regInput < fInputEnd then
             Exit;
         end;
-      OP_BOLML:
-        if reginput > fInputStart then
+
+      OP_EOL2:
         begin
-          nextch := (reginput - 1)^;
-          if (nextch <> fLinePairedSeparatorTail) or
-            ((reginput - 1) <= fInputStart) or
-            ((reginput - 2)^ <> fLinePairedSeparatorHead) then
+          // \Z matches at the very and + before the final line-break (LF and CR LF)
+          if regInput < fInputEnd then
           begin
-            if (nextch = fLinePairedSeparatorHead) and
-              (reginput^ = fLinePairedSeparatorTail) then
-              Exit; // don't stop between paired separator
-            if not IsCustomLineSeparator(nextch) then
+            if (regInput = fInputEnd - 1) and (regInput^ = #10) then
+              begin end
+            else
+            if (regInput = fInputEnd - 2) and (regInput^ = #13) and ((regInput + 1) ^ = #10) then
+              begin end
+            else
               Exit;
           end;
         end;
-      OP_EOLML:
-        if reginput < fInputEnd then
+
+      OP_BOL_ML:
+        if regInput > fInputStart then
         begin
-          nextch := reginput^;
-          if (nextch <> fLinePairedSeparatorHead) or
-            ((reginput + 1)^ <> fLinePairedSeparatorTail) then
+          if ((regInput - 1) <= fInputStart) or
+            not IsPairedBreak(regInput - 2) then
           begin
-            if (nextch = fLinePairedSeparatorTail) and (reginput > fInputStart)
-              and ((reginput - 1)^ = fLinePairedSeparatorHead) then
-              Exit; // don't stop between paired separator
-            if not IsCustomLineSeparator(nextch) then
+            // don't stop between paired separator
+            if IsPairedBreak(regInput - 1) then
+              Exit;
+            if not IsCustomLineSeparator((regInput - 1)^) then
               Exit;
           end;
         end;
+
+      OP_EOL_ML:
+        if regInput < fInputEnd then
+        begin
+          if not IsPairedBreak(regInput) then
+          begin
+            // don't stop between paired separator
+            if (regInput > fInputStart) and IsPairedBreak(regInput - 1) then
+              Exit;
+            if not IsCustomLineSeparator(regInput^) then
+              Exit;
+          end;
+        end;
+
       OP_ANY:
         begin
-          if reginput = fInputEnd then
+          if regInput >= fInputCurrentEnd then
             Exit;
-          Inc(reginput);
+          {$IFDEF UNICODEEX}
+          IncUnicode(regInput);
+          {$ELSE}
+          Inc(regInput);
+          {$ENDIF}
         end;
-      OP_ANYML:
-        begin // ###0.941
-          if (reginput = fInputEnd) or
-            ((reginput^ = fLinePairedSeparatorHead) and
-            ((reginput + 1)^ = fLinePairedSeparatorTail)) or
-            IsCustomLineSeparator(reginput^)
+
+      OP_ANY_ML:
+        begin
+          if (regInput >= fInputCurrentEnd) or
+            IsPairedBreak(regInput) or
+            IsCustomLineSeparator(regInput^)
           then
             Exit;
-          Inc(reginput);
+          {$IFDEF UNICODEEX}
+          IncUnicode(regInput);
+          {$ELSE}
+          Inc(regInput);
+          {$ENDIF}
         end;
+
       OP_ANYDIGIT:
         begin
-          if (reginput = fInputEnd) or not IsDigitChar(reginput^) then
+          if (regInput >= fInputCurrentEnd) or not IsDigitChar(regInput^) then
             Exit;
-          Inc(reginput);
+          Inc(regInput);
         end;
+
       OP_NOTDIGIT:
         begin
-          if (reginput = fInputEnd) or IsDigitChar(reginput^) then
+          if (regInput >= fInputCurrentEnd) or IsDigitChar(regInput^) then
             Exit;
-          Inc(reginput);
+          {$IFDEF UNICODEEX}
+          IncUnicode(regInput);
+          {$ELSE}
+          Inc(regInput);
+          {$ENDIF}
         end;
+
       OP_ANYLETTER:
         begin
-          if (reginput = fInputEnd) or not IsWordChar(reginput^) // ###0.943
-          then
+          if (regInput >= fInputCurrentEnd) or not IsWordChar(regInput^) then
             Exit;
-          Inc(reginput);
+          Inc(regInput);
         end;
+
       OP_NOTLETTER:
         begin
-          if (reginput = fInputEnd) or IsWordChar(reginput^) // ###0.943
-          then
+          if (regInput >= fInputCurrentEnd) or IsWordChar(regInput^) then
             Exit;
-          Inc(reginput);
+          {$IFDEF UNICODEEX}
+          IncUnicode(regInput);
+          {$ELSE}
+          Inc(regInput);
+          {$ENDIF}
         end;
+
       OP_ANYSPACE:
         begin
-          if (reginput = fInputEnd) or not IsSpaceChar(reginput^) // ###0.943
-          then
+          if (regInput >= fInputCurrentEnd) or not IsSpaceChar(regInput^) then
             Exit;
-          Inc(reginput);
+          Inc(regInput);
         end;
+
       OP_NOTSPACE:
         begin
-          if (reginput = fInputEnd) or IsSpaceChar(reginput^) // ###0.943
-          then
+          if (regInput >= fInputCurrentEnd) or IsSpaceChar(regInput^) then
             Exit;
-          Inc(reginput);
+          {$IFDEF UNICODEEX}
+          IncUnicode(regInput);
+          {$ELSE}
+          Inc(regInput);
+          {$ENDIF}
         end;
+
       OP_ANYVERTSEP:
         begin
-          if (reginput = fInputEnd) or not IsLineSeparator(reginput^) then
+          if (regInput >= fInputCurrentEnd) or not IsVertLineSeparator(regInput^) then
             Exit;
-          Inc(reginput);
+          Inc(regInput);
         end;
+
       OP_NOTVERTSEP:
         begin
-          if (reginput = fInputEnd) or IsLineSeparator(reginput^) then
+          if (regInput >= fInputCurrentEnd) or IsVertLineSeparator(regInput^) then
             Exit;
-          Inc(reginput);
+          {$IFDEF UNICODEEX}
+          IncUnicode(regInput);
+          {$ELSE}
+          Inc(regInput);
+          {$ENDIF}
         end;
+
       OP_ANYHORZSEP:
         begin
-          if (reginput = fInputEnd) or not IsHorzSeparator(reginput^) then
+          if (regInput >= fInputCurrentEnd) or not IsHorzSeparator(regInput^) then
             Exit;
-          Inc(reginput);
+          Inc(regInput);
         end;
+
       OP_NOTHORZSEP:
         begin
-          if (reginput = fInputEnd) or IsHorzSeparator(reginput^) then
+          if (regInput >= fInputCurrentEnd) or IsHorzSeparator(regInput^) then
             Exit;
-          Inc(reginput);
+          {$IFDEF UNICODEEX}
+          IncUnicode(regInput);
+          {$ELSE}
+          Inc(regInput);
+          {$ENDIF}
         end;
-      OP_EXACTLYCI:
+
+      OP_EXACTLY_CI:
         begin
           opnd := scan + REOpSz + RENextOffSz; // OPERAND
-          Len := PLongInt(opnd)^;
+          Len := unaligned(PLongInt(opnd)^);
+          if (regInput + Len > fInputCurrentEnd) then
+            Exit;
           Inc(opnd, RENumberSz);
           // Inline the first character, for speed.
-          if (opnd^ <> reginput^) and (InvertCase(opnd^) <> reginput^) then
+          if (unaligned(opnd^) <> unaligned(regInput^)) and (_LowerCase(unaligned(opnd^)) <> unaligned(regInput^)) then
             Exit;
-          // ###0.929 begin
           no := Len;
-          save := reginput;
+          save := regInput;
           while no > 1 do
           begin
             Inc(save);
             Inc(opnd);
-            if (opnd^ <> save^) and (InvertCase(opnd^) <> save^) then
+            if (unaligned(opnd^) <> unaligned(save^)) and (_LowerCase(unaligned(opnd^)) <> unaligned(save^)) then
               Exit;
             Dec(no);
           end;
-          // ###0.929 end
-          Inc(reginput, Len);
+          Inc(regInput, Len);
         end;
+
       OP_EXACTLY:
         begin
           opnd := scan + REOpSz + RENextOffSz; // OPERAND
-          Len := PLongInt(opnd)^;
+          Len := unaligned(PLongInt(opnd)^);
+          if (regInput + Len > fInputCurrentEnd) then
+            Exit;
           Inc(opnd, RENumberSz);
           // Inline the first character, for speed.
-          if opnd^ <> reginput^ then
+          if opnd^ <> regInput^ then
             Exit;
-          // ###0.929 begin
           no := Len;
-          save := reginput;
+          save := regInput;
           while no > 1 do
           begin
             Inc(save);
@@ -3825,275 +5820,579 @@ begin
               Exit;
             Dec(no);
           end;
-          // ###0.929 end
-          Inc(reginput, Len);
+          Inc(regInput, Len);
         end;
+
       OP_BSUBEXP:
-        begin // ###0.936
-          no := Ord((scan + REOpSz + RENextOffSz)^);
+        begin
+          no := unaligned(PReGroupIndex((scan + REOpSz + RENextOffSz))^);
           no := GrpIndexes[no];
           if no < 0 then
             Exit;
-          if startp[no] = nil then
+          opnd := GrpBounds[regRecursion].GrpStart[no];
+          if opnd = nil then
             Exit;
-          if endp[no] = nil then
+          opGrpEnd := GrpBounds[regRecursion].GrpEnd[no];
+          if opGrpEnd = nil then
             Exit;
-          save := reginput;
-          opnd := startp[no];
-          while opnd < endp[no] do
+          save := regInput;
+          while opnd < opGrpEnd do
           begin
-            if (save >= fInputEnd) or (save^ <> opnd^) then
+            if (save >= fInputCurrentEnd) or (save^ <> opnd^) then
               Exit;
             Inc(save);
             Inc(opnd);
           end;
-          reginput := save;
+          regInput := save;
         end;
-      OP_BSUBEXPCI:
-        begin // ###0.936
-          no := Ord((scan + REOpSz + RENextOffSz)^);
+
+      OP_BSUBEXP_CI:
+        begin
+          no := unaligned(PReGroupIndex((scan + REOpSz + RENextOffSz))^);
           no := GrpIndexes[no];
           if no < 0 then
             Exit;
-          if startp[no] = nil then
+          opnd := GrpBounds[regRecursion].GrpStart[no];
+          if opnd = nil then
             Exit;
-          if endp[no] = nil then
+          opGrpEnd := GrpBounds[regRecursion].GrpEnd[no];
+          if opGrpEnd = nil then
             Exit;
-          save := reginput;
-          opnd := startp[no];
-          while opnd < endp[no] do
+          save := regInput;
+          while opnd < opGrpEnd do
           begin
-            if (save >= fInputEnd) or
+            if (save >= fInputCurrentEnd) or
               ((save^ <> opnd^) and (save^ <> InvertCase(opnd^))) then
               Exit;
             Inc(save);
             Inc(opnd);
           end;
-          reginput := save;
+          regInput := save;
         end;
+
       OP_ANYOF:
         begin
-          if (reginput = fInputEnd) or
-            not FindInCharClass(scan + REOpSz + RENextOffSz, reginput^, False) then
+          if (regInput >= fInputCurrentEnd) or
+            not FindInCharClass(scan + REOpSz + RENextOffSz, regInput^, False) then
             Exit;
-          Inc(reginput);
+          {$IFDEF UNICODEEX}
+          IncUnicode(regInput);
+          {$ELSE}
+          Inc(regInput);
+          {$ENDIF}
         end;
+
       OP_ANYBUT:
         begin
-          if (reginput = fInputEnd) or
-            FindInCharClass(scan + REOpSz + RENextOffSz, reginput^, False) then
+          if (regInput >= fInputCurrentEnd) or
+            FindInCharClass(scan + REOpSz + RENextOffSz, regInput^, False) then
             Exit;
-          Inc(reginput);
+          {$IFDEF UNICODEEX}
+          IncUnicode(regInput);
+          {$ELSE}
+          Inc(regInput);
+          {$ENDIF}
         end;
-      OP_ANYOFCI:
+
+      OP_ANYOF_CI:
         begin
-          if (reginput = fInputEnd) or
-            not FindInCharClass(scan + REOpSz + RENextOffSz, reginput^, True) then
+          if (regInput >= fInputCurrentEnd) or
+            not FindInCharClass(scan + REOpSz + RENextOffSz, regInput^, True) then
             Exit;
-          Inc(reginput);
+          {$IFDEF UNICODEEX}
+          IncUnicode(regInput);
+          {$ELSE}
+          Inc(regInput);
+          {$ENDIF}
         end;
-      OP_ANYBUTCI:
+
+      OP_ANYBUT_CI:
         begin
-          if (reginput = fInputEnd) or
-            FindInCharClass(scan + REOpSz + RENextOffSz, reginput^, True) then
+          if (regInput >= fInputCurrentEnd) or
+            FindInCharClass(scan + REOpSz + RENextOffSz, regInput^, True) then
             Exit;
-          Inc(reginput);
+          {$IFDEF UNICODEEX}
+          IncUnicode(regInput);
+          {$ELSE}
+          Inc(regInput);
+          {$ENDIF}
         end;
+
       OP_NOTHING:
         ;
       OP_COMMENT:
         ;
       OP_BACK:
         ;
-      Succ(OP_OPEN) .. TREOp(Ord(OP_OPEN) + NSUBEXP - 1):
-        begin // ###0.929
-          no := Ord(scan^) - Ord(OP_OPEN);
-          // save := reginput;
-          save := startp[no]; // ###0.936
-          startp[no] := reginput; // ###0.936
+
+      OP_OPEN, OP_OPEN_ATOMIC:
+        begin
+          no := unaligned(PReGroupIndex((scan + REOpSz + RENextOffSz))^);
+          save := GrpBounds[regRecursion].GrpStart[no];
+          opnd := GrpBounds[regRecursion].GrpEnd[no]; // save2
+          GrpBounds[regRecursion].GrpStart[no] := regInput;
           Result := MatchPrim(next);
-          if not Result // ###0.936
-          then
-            startp[no] := save;
-          // if Result and (startp [no] = nil)
-          // then startp [no] := save;
-          // Don't set startp if some later invocation of the same
-          // parentheses already has.
+          if GrpBacktrackingAsAtom[no] then
+            IsBacktrackingGroupAsAtom := False;
+          GrpBacktrackingAsAtom[no] := False;
+          if not Result then begin
+            GrpBounds[regRecursion].GrpStart[no] := save;
+            GrpBounds[regRecursion].GrpEnd[no] := opnd;
+          end;
           Exit;
         end;
-      Succ(OP_CLOSE) .. TREOp(Ord(OP_CLOSE) + NSUBEXP - 1):
-        begin // ###0.929
-          no := Ord(scan^) - Ord(OP_CLOSE);
-          // save := reginput;
-          save := endp[no]; // ###0.936
-          endp[no] := reginput; // ###0.936
+
+      OP_CLOSE:
+        begin
+          no := unaligned(PReGroupIndex((scan + REOpSz + RENextOffSz))^);
+          // handle atomic group, mark it as "done"
+          // (we are here because some OP_BRANCH is matched)
+          GrpBounds[regRecursion].GrpEnd[no] := regInput;
+
+          // if we are in OP_SUBCALL* call, it called OP_OPEN*, so we must return
+          // in OP_CLOSE, without going to next opcode
+          if CurrentSubCalled = no then
+          begin
+            Result := True;
+            Exit;
+          end;
+        end;
+
+      OP_CLOSE_ATOMIC:
+        begin
+          no := unaligned(PReGroupIndex((scan + REOpSz + RENextOffSz))^);
+          // handle atomic group, mark it as "done"
+          // (we are here because some OP_BRANCH is matched)
+          GrpBounds[regRecursion].GrpEnd[no] := regInput;
+
           Result := MatchPrim(next);
-          if not Result // ###0.936
-          then
-            endp[no] := save;
-          // if Result and (endp [no] = nil)
-          // then endp [no] := save;
-          // Don't set endp if some later invocation of the same
-          // parentheses already has.
+          if not Result then begin
+            if not IsBacktrackingGroupAsAtom then begin
+              GrpBacktrackingAsAtom[no] := True;
+              IsBacktrackingGroupAsAtom := True;
+            end;
+          end;
           Exit;
         end;
+
+      OP_LOOKAHEAD, OP_LOOKAHEAD_NEG:
+        begin
+          Local.IsNegativeLook := (scan^ = OP_LOOKAHEAD_NEG);
+
+          Local.LookAroundInfo.InputPos := regInput;
+          Local.LookAroundInfo.IsNegative := Local.IsNegativeLook;
+          Local.LookAroundInfo.HasMatchedToEnd := False;
+          Local.LookAroundInfo.IsBackTracking := False;
+          Local.LookAroundInfo.OuterInfo := LookAroundInfoList;
+          Local.LookAroundInfo.savedInputCurrentEnd := fInputCurrentEnd;
+          LookAroundInfoList := @Local.LookAroundInfo;
+          fInputCurrentEnd := fInputEnd;
+
+          scan := PRegExprChar(AlignToPtr(scan + 1)) + RENextOffSz;
+          Result := MatchPrim(scan);
+
+          if Local.LookAroundInfo.IsBackTracking then
+            IsBacktrackingGroupAsAtom := False;
+          LookAroundInfoList := Local.LookAroundInfo.OuterInfo;
+          fInputCurrentEnd := Local.LookAroundInfo.savedInputCurrentEnd;
+
+          opnd := PRegExprChar(AlignToPtr(next + 1)) + RENextOffSz; // Successor of OP_LOOKAHEAD_END;
+          if Local.IsNegativeLook then begin
+            Result := (unaligned(opnd^) = OP_LOOKAROUND_OPTIONAL);
+            if not Result then
+              Result := (not Local.LookAroundInfo.HasMatchedToEnd);
+            if Result then begin
+              next := regNextQuick(next);                             // Next-Pointer of OP_LOOKAHEAD_END
+              if (unaligned(next^) = OP_LOOKAROUND_OPTIONAL) then
+                next := PRegExprChar(AlignToPtr(next + 1)) + RENextOffSz;
+              regInput := Local.LookAroundInfo.InputPos;
+              Result := False;
+              scan := next;
+              continue;
+            end;
+          end
+          else
+          if (unaligned(opnd^) = OP_LOOKAROUND_OPTIONAL) then begin
+            if not Local.LookAroundInfo.HasMatchedToEnd then begin
+              next := regNextQuick(next);                             // Next-Pointer of OP_LOOKAHEAD_END
+              if (unaligned(next^) = OP_LOOKAROUND_OPTIONAL) then
+                next := PRegExprChar(AlignToPtr(next + 1)) + RENextOffSz;
+              regInput := Local.LookAroundInfo.InputPos;
+              Result := False;
+              scan := next;
+              continue;
+            end;
+          end;
+
+          if not Result then
+            regInput := Local.LookAroundInfo.InputPos;
+
+          Exit;
+        end;
+
+      OP_LOOKBEHIND, OP_LOOKBEHIND_NEG:
+        begin
+          Local.IsNegativeLook := (scan^ = OP_LOOKBEHIND_NEG);
+          scan := PRegExprChar(AlignToPtr(scan + 1)) + RENextOffSz;
+          Local.IsGreedy := unaligned(PReOpLookBehindOptions(scan)^).IsGreedy;
+
+          Local.LookAroundInfo.InputPos := regInput;
+          Local.LookAroundInfo.IsNegative := Local.IsNegativeLook;
+          Local.LookAroundInfo.HasMatchedToEnd := False;
+          Local.LookAroundInfo.IsBackTracking := False;
+          Local.LookAroundInfo.OuterInfo := LookAroundInfoList;
+          Local.LookAroundInfo.savedInputCurrentEnd := fInputCurrentEnd;
+          LookAroundInfoList := @Local.LookAroundInfo;
+          fInputCurrentEnd := regInput;
+
+          Result := regInput - fInputStart >= unaligned(PReOpLookBehindOptions(scan)^).MatchLenMin;
+          if Result then begin
+            if Local.IsGreedy = OPT_LOOKBEHIND_FIXED then begin
+              regInput := regInput - unaligned(PReOpLookBehindOptions(scan)^).MatchLenMin;
+              inc(scan, ReOpLookBehindOptionsSz);
+              Result := MatchPrim(scan)
+            end
+            else
+            if Local.IsGreedy = OPT_LOOKBEHIND_NON_GREEDY then begin
+              Local.InpStart := regInput - unaligned(PReOpLookBehindOptions(scan)^).MatchLenMin;
+              if regInput - fInputStart >= unaligned(PReOpLookBehindOptions(scan)^).MatchLenMax then
+                save := regInput - unaligned(PReOpLookBehindOptions(scan)^).MatchLenMax
+              else
+                save := fInputStart;
+              inc(scan, ReOpLookBehindOptionsSz);
+              repeat
+                regInput := Local.InpStart;
+                dec(Local.InpStart);
+                Result := MatchPrim(scan);
+              until Local.LookAroundInfo.HasMatchedToEnd or (Local.InpStart < save);
+            end
+            else begin
+              if regInput - fInputStart >= unaligned(PReOpLookBehindOptions(scan)^).MatchLenMax then
+                Local.InpStart := regInput - unaligned(PReOpLookBehindOptions(scan)^).MatchLenMax
+              else
+                Local.InpStart := fInputStart;
+              save := Local.LookAroundInfo.InputPos - unaligned(PReOpLookBehindOptions(scan)^).MatchLenMin;
+              inc(scan, ReOpLookBehindOptionsSz);
+              repeat
+                regInput := Local.InpStart;
+                inc(Local.InpStart);
+                Result := MatchPrim(scan);
+              until Local.LookAroundInfo.HasMatchedToEnd or (Local.InpStart > save);
+            end;
+          end;
+
+          if Local.LookAroundInfo.IsBackTracking then
+            IsBacktrackingGroupAsAtom := False;
+          LookAroundInfoList := Local.LookAroundInfo.OuterInfo;
+          fInputCurrentEnd := Local.LookAroundInfo.savedInputCurrentEnd;
+
+          opnd := PRegExprChar(AlignToPtr(next + 1)) + RENextOffSz; // Successor of OP_LOOKAHEAD_END;
+          if Local.IsNegativeLook then begin
+            Result := (unaligned(opnd^) = OP_LOOKAROUND_OPTIONAL);
+            if not Result then
+              Result := not Local.LookAroundInfo.HasMatchedToEnd;
+            if Result then begin
+              next := regNextQuick(next);                             // Next-Pointer of OP_LOOKAHEAD_END
+              if (unaligned(next^) = OP_LOOKAROUND_OPTIONAL) then
+                next := PRegExprChar(AlignToPtr(next + 1)) + RENextOffSz;
+              regInput := Local.LookAroundInfo.InputPos;
+              Result := False;
+              scan := next;
+              continue;
+            end;
+          end
+          else
+          if (unaligned(opnd^) = OP_LOOKAROUND_OPTIONAL) then begin
+            if not Local.LookAroundInfo.HasMatchedToEnd then begin
+              next := regNextQuick(next);                             // Next-Pointer of OP_LOOKAHEAD_END
+              if (unaligned(next^) = OP_LOOKAROUND_OPTIONAL) then
+                next := PRegExprChar(AlignToPtr(next + 1)) + RENextOffSz;
+              regInput := Local.LookAroundInfo.InputPos;
+              Result := False;
+              scan := next;
+              continue;
+            end;
+          end;
+
+          if not Result then
+            regInput := Local.LookAroundInfo.InputPos;
+          Exit;
+        end;
+
+      OP_LOOKAHEAD_END:
+        begin
+          if LookAroundInfoList = nil then
+            Exit;
+          Local.LookAroundInfoPtr := LookAroundInfoList;
+          Local.LookAroundInfoPtr.HasMatchedToEnd := True;
+
+          if not Local.LookAroundInfoPtr^.IsNegative then begin
+            fInputCurrentEnd := Local.LookAroundInfoPtr^.savedInputCurrentEnd;
+            regInput := Local.LookAroundInfoPtr^.InputPos;
+            LookAroundInfoList := Local.LookAroundInfoPtr^.OuterInfo;
+
+            if (unaligned(next^) = OP_LOOKAROUND_OPTIONAL) then
+              next := PRegExprChar(AlignToPtr(next + 1)) + RENextOffSz;
+            Result := MatchPrim(next);
+            LookAroundInfoList := Local.LookAroundInfoPtr;
+          end;
+
+          if (not Result) and not IsBacktrackingGroupAsAtom then begin
+            IsBacktrackingGroupAsAtom := True;
+            Local.LookAroundInfoPtr.IsBackTracking := True;
+          end;
+          Exit;
+        end;
+
+      OP_LOOKBEHIND_END:
+        begin
+          if LookAroundInfoList = nil then
+            Exit;
+
+          Local.LookAroundInfoPtr := LookAroundInfoList;
+          if not (Local.LookAroundInfoPtr^.InputPos = regInput) then
+            Exit;
+
+          Local.LookAroundInfoPtr.HasMatchedToEnd := True;
+
+          if not Local.LookAroundInfoPtr^.IsNegative then begin
+            regInput := Local.LookAroundInfoPtr^.InputPos;
+            fInputCurrentEnd := Local.LookAroundInfoPtr^.savedInputCurrentEnd;
+            LookAroundInfoList := Local.LookAroundInfoPtr^.OuterInfo;
+
+            if (unaligned(next^) = OP_LOOKAROUND_OPTIONAL) then
+              next := PRegExprChar(AlignToPtr(next + 1)) + RENextOffSz;
+            Result := MatchPrim(next);
+            LookAroundInfoList := Local.LookAroundInfoPtr;
+          end;
+
+          if (not Result) and not IsBacktrackingGroupAsAtom then begin
+            IsBacktrackingGroupAsAtom := True;
+            Local.LookAroundInfoPtr.IsBackTracking := True;
+          end;
+          Exit;
+        end;
+
       OP_BRANCH:
         begin
-          if (next^ <> OP_BRANCH) // No choice.
-          then
-            next := scan + REOpSz + RENextOffSz // Avoid recursion
-          else
-          begin
-            repeat
-              save := reginput;
-              Result := MatchPrim(scan + REOpSz + RENextOffSz);
-              if Result then
-                Exit;
-              reginput := save;
-              scan := regnext(scan);
-            until (scan = nil) or (scan^ <> OP_BRANCH);
-            Exit;
-          end;
+          repeat
+            save := regInput;
+            Result := MatchPrim(scan + REOpSz + RENextOffSz + REBranchArgSz);
+            if Result then
+              Exit;
+            // if branch worked until OP_CLOSE, and marked atomic group as "done", then exit
+            regInput := save;
+            if IsBacktrackingGroupAsAtom then
+              Exit;
+            scan := next;
+            Assert(scan <> nil);
+            next := regNextQuick(scan);
+            if  (unaligned(next^) <> OP_BRANCH) then
+              break;
+          until  False;
+          next := scan + REOpSz + RENextOffSz + REBranchArgSz; // Avoid recursion
         end;
+
+      OP_GBRANCH, OP_GBRANCH_EX, OP_GBRANCH_EX_CI:
+        begin
+          Assert((unaligned(next^) = OP_BRANCH) or (unaligned(next^) = OP_GBRANCH) or (unaligned(next^) = OP_GBRANCH_EX) or (unaligned(next^) = OP_GBRANCH_EX_CI));
+          repeat
+            save := regInput;
+            case unaligned(scan^) of
+              OP_GBRANCH, OP_BRANCH:
+                Result := MatchPrim(scan + REOpSz + RENextOffSz + REBranchArgSz);
+              OP_GBRANCH_EX:
+                if (unaligned(regInput^) = unaligned((scan + REOpSz + RENextOffSz)^)) then
+                  Result := MatchPrim(scan + REOpSz + RENextOffSz + REBranchArgSz);
+              OP_GBRANCH_EX_CI:
+                if (unaligned(regInput^) = unaligned((scan + REOpSz + RENextOffSz)^)) or
+                   (unaligned(regInput^) = unaligned((scan + REOpSz + RENextOffSz + 1)^))
+                then
+                  Result := MatchPrim(scan + REOpSz + RENextOffSz + REBranchArgSz);
+            end;
+            if Result then
+              Exit;
+            // if branch worked until OP_CLOSE, and marked atomic group as "done", then exit
+            regInput := save;
+            if IsBacktrackingGroupAsAtom then
+              Exit;
+            scan := next;
+            Assert(scan <> nil);
+            next := regNextQuick(scan);
+            if  (unaligned(next^) <> OP_BRANCH) and (unaligned(next^) <> OP_GBRANCH) and (unaligned(next^) <> OP_GBRANCH_EX) and (unaligned(next^) <> OP_GBRANCH_EX_CI) then
+              break;
+          until  False;
+          case unaligned(scan^) of
+            OP_GBRANCH_EX:
+              if (unaligned(regInput^) <> unaligned((scan + REOpSz + RENextOffSz)^)) then
+                exit;
+            OP_GBRANCH_EX_CI:
+              if (unaligned(regInput^) <> unaligned((scan + REOpSz + RENextOffSz)^)) and
+                 (unaligned(regInput^) <> unaligned((scan + REOpSz + RENextOffSz + 1)^))
+              then
+                exit;
+          end;
+          next := scan + REOpSz + RENextOffSz + REBranchArgSz; // Avoid recursion
+        end;
+
       {$IFDEF ComplexBraces}
       OP_LOOPENTRY:
-        begin // ###0.925
-          no := LoopStackIdx;
-          Inc(LoopStackIdx);
-          if LoopStackIdx > LoopStackMax then
-          begin
-            Error(reeLoopStackExceeded);
-            Exit;
-          end;
-          save := reginput;
-          LoopStack[LoopStackIdx] := 0; // init loop counter
+        begin
+          Local.LoopInfo.Count := 0;
+          Local.LoopInfo.BackTrackingAsAtom := False;
+          Local.LoopInfo.CurrentRegInput := nil;
+          Local.LoopInfo.OuterLoop := CurrentLoopInfoListPtr;
+          CurrentLoopInfoListPtr := @Local.LoopInfo;
+          save := regInput;
           Result := MatchPrim(next); // execute loop
-          LoopStackIdx := no; // cleanup
-          if Result then
-            Exit;
-          reginput := save;
+          CurrentLoopInfoListPtr := Local.LoopInfo.OuterLoop;
+          if Local.LoopInfo.BackTrackingAsAtom then
+            IsBacktrackingGroupAsAtom := False;
+          if not Result then
+            regInput := save;
           Exit;
         end;
-      OP_LOOP, OP_LOOPNG:
-        begin // ###0.940
-          if LoopStackIdx <= 0 then
-          begin
+
+      OP_LOOP, OP_LOOP_NG, OP_LOOP_POSS:
+        begin
+          if CurrentLoopInfoListPtr = nil then begin
             Error(reeLoopWithoutEntry);
             Exit;
           end;
-          opnd := scan + PRENextOff(AlignToPtr(scan + REOpSz + RENextOffSz + 2 * REBracesArgSz))^;
-          BracesMin := PREBracesArg(AlignToInt(scan + REOpSz + RENextOffSz))^;
-          Bracesmax := PREBracesArg(AlignToPtr(scan + REOpSz + RENextOffSz + REBracesArgSz))^;
-          save := reginput;
-          if LoopStack[LoopStackIdx] >= BracesMin then
+          opnd := scan + unaligned(PRENextOff(AlignToPtr(scan + REOpSz + RENextOffSz + 2 * REBracesArgSz))^);
+          BracesMin := unaligned(PREBracesArg(AlignToInt(scan + REOpSz + RENextOffSz))^);
+          BracesMax := unaligned(PREBracesArg(AlignToPtr(scan + REOpSz + RENextOffSz + REBracesArgSz))^);
+          save := regInput;
+          Local.LoopInfoListPtr := CurrentLoopInfoListPtr;
+          if Local.LoopInfoListPtr^.Count >= BracesMin then
           begin // Min alredy matched - we can work
-            if scan^ = OP_LOOP then
+            Result := (BracesMax = MaxBracesArg) and // * or +
+                      (Local.LoopInfoListPtr^.CurrentRegInput = regInput);
+            if Result then begin
+              CurrentLoopInfoListPtr := Local.LoopInfoListPtr^.OuterLoop;
+              Result := MatchPrim(next);
+              CurrentLoopInfoListPtr := Local.LoopInfoListPtr;
+              if not Result then
+                regInput := save;
+              exit;
+            end;
+
+            Local.LoopInfoListPtr^.CurrentRegInput := regInput;
+            if not (unaligned(scan^) = OP_LOOP_NG) then
             begin
               // greedy way - first try to max deep of greed ;)
-              if LoopStack[LoopStackIdx] < Bracesmax then
+              if Local.LoopInfoListPtr^.Count < BracesMax then
               begin
-                Inc(LoopStack[LoopStackIdx]);
-                no := LoopStackIdx;
+                Inc(Local.LoopInfoListPtr^.Count);
                 Result := MatchPrim(opnd);
-                LoopStackIdx := no;
                 if Result then
                   Exit;
-                reginput := save;
+                if IsBacktrackingGroupAsAtom then
+                  Exit;
+                Dec(Local.LoopInfoListPtr^.Count);
+                regInput := save;
               end;
-              Dec(LoopStackIdx); // Fail. May be we are too greedy? ;)
+              CurrentLoopInfoListPtr := Local.LoopInfoListPtr^.OuterLoop;
               Result := MatchPrim(next);
+              CurrentLoopInfoListPtr := Local.LoopInfoListPtr;
+
+              if IsBacktrackingGroupAsAtom then
+                Exit;
+              if (unaligned(scan^) = OP_LOOP_POSS) and (not Result) then begin
+                Local.LoopInfoListPtr^.BackTrackingAsAtom := True;
+                IsBacktrackingGroupAsAtom := True;
+                exit;
+              end;
               if not Result then
-                reginput := save;
+                regInput := save;
               Exit;
             end
             else
             begin
               // non-greedy - try just now
+              CurrentLoopInfoListPtr := Local.LoopInfoListPtr^.OuterLoop;
               Result := MatchPrim(next);
+              CurrentLoopInfoListPtr := Local.LoopInfoListPtr;
               if Result then
-                Exit
-              else
-                reginput := save; // failed - move next and try again
-              if LoopStack[LoopStackIdx] < Bracesmax then
+                Exit;
+              if IsBacktrackingGroupAsAtom then
+                Exit;
+              regInput := save; // failed - move next and try again
+              if Local.LoopInfoListPtr^.Count < BracesMax then
               begin
-                Inc(LoopStack[LoopStackIdx]);
-                no := LoopStackIdx;
+                Inc(Local.LoopInfoListPtr^.Count);
                 Result := MatchPrim(opnd);
-                LoopStackIdx := no;
                 if Result then
                   Exit;
-                reginput := save;
+                if IsBacktrackingGroupAsAtom then
+                  Exit;
+                Dec(Local.LoopInfoListPtr^.Count);
+                regInput := save;
               end;
-              Dec(LoopStackIdx); // Failed - back up
               Exit;
             end
           end
           else
           begin // first match a min_cnt times
-            Inc(LoopStack[LoopStackIdx]);
-            no := LoopStackIdx;
+            Inc(Local.LoopInfoListPtr^.Count);
+            Local.LoopInfoListPtr^.CurrentRegInput := regInput;
             Result := MatchPrim(opnd);
-            LoopStackIdx := no;
             if Result then
               Exit;
-            Dec(LoopStack[LoopStackIdx]);
-            reginput := save;
+            if IsBacktrackingGroupAsAtom then
+              Exit;
+            Dec(Local.LoopInfoListPtr^.Count);
+            regInput := save;
             Exit;
           end;
         end;
       {$ENDIF}
-      OP_STAR, OP_PLUS, OP_BRACES, OP_STARNG, OP_PLUSNG, OP_BRACESNG:
+
+      OP_STAR, OP_PLUS, OP_BRACES, OP_STAR_NG, OP_PLUS_NG, OP_BRACES_NG:
         begin
           // Lookahead to avoid useless match attempts when we know
           // what character comes next.
           nextch := #0;
           if next^ = OP_EXACTLY then
-            nextch := (next + REOpSz + RENextOffSz + RENumberSz)^;
-          Bracesmax := MaxInt; // infinite loop for * and + //###0.92
-          if (scan^ = OP_STAR) or (scan^ = OP_STARNG) then
+            nextch := unaligned((next + REOpSz + RENextOffSz + RENumberSz)^);
+          BracesMax := MaxInt; // infinite loop for * and +
+          if (unaligned(scan^) = OP_STAR) or (unaligned(scan^) = OP_STAR_NG) then
             BracesMin := 0 // star
-          else if (scan^ = OP_PLUS) or (scan^ = OP_PLUSNG) then
+          else if (unaligned(scan^) = OP_PLUS) or (unaligned(scan^) = OP_PLUS_NG) then
             BracesMin := 1 // plus
           else
           begin // braces
-            BracesMin := PREBracesArg(AlignToPtr(scan + REOpSz + RENextOffSz))^;
-            Bracesmax := PREBracesArg(AlignToPtr(scan + REOpSz + RENextOffSz + REBracesArgSz))^;
+            BracesMin := unaligned(PREBracesArg(AlignToPtr(scan + REOpSz + RENextOffSz))^);
+            BracesMax := unaligned(PREBracesArg(AlignToPtr(scan + REOpSz + RENextOffSz + REBracesArgSz))^);
           end;
-          save := reginput;
+          save := regInput;
           opnd := scan + REOpSz + RENextOffSz;
-          if (scan^ = OP_BRACES) or (scan^ = OP_BRACESNG) then
+          if (unaligned(scan^) = OP_BRACES) or (unaligned(scan^) = OP_BRACES_NG) then
             Inc(opnd, 2 * REBracesArgSz);
 
-          if (scan^ = OP_PLUSNG) or (scan^ = OP_STARNG) or (scan^ = OP_BRACESNG) then
+          if (unaligned(scan^) = OP_PLUS_NG) or (unaligned(scan^) = OP_STAR_NG) or (unaligned(scan^) = OP_BRACES_NG) then
           begin
             // non-greedy mode
-            Bracesmax := regrepeat(opnd, Bracesmax);
+            BracesMax := FindRepeated(opnd, BracesMax);
             // don't repeat more than BracesMax
             // Now we know real Max limit to move forward (for recursion 'back up')
             // In some cases it can be faster to check only Min positions first,
             // but after that we have to check every position separtely instead
             // of fast scannig in loop.
             no := BracesMin;
-            while no <= Bracesmax do
+            while no <= BracesMax do
             begin
-              reginput := save + no;
+              regInput := save + no;
               // If it could work, try it.
-              if (nextch = #0) or (reginput^ = nextch) then
+              if (nextch = #0) or (unaligned(regInput^) = nextch) then
               begin
-                {$IFDEF ComplexBraces}
-                System.Move(LoopStack, SavedLoopStack, SizeOf(LoopStack));
-                // ###0.925
-                SavedLoopStackIdx := LoopStackIdx;
-                {$ENDIF}
                 if MatchPrim(next) then
                 begin
                   Result := True;
                   Exit;
                 end;
-                {$IFDEF ComplexBraces}
-                System.Move(SavedLoopStack, LoopStack, SizeOf(LoopStack));
-                LoopStackIdx := SavedLoopStackIdx;
-                {$ENDIF}
+                if IsBacktrackingGroupAsAtom then
+                  Exit;
               end;
               Inc(no); // Couldn't or didn't - move forward.
             end; { of while }
@@ -4101,129 +6400,286 @@ begin
           end
           else
           begin // greedy mode
-            no := regrepeat(opnd, Bracesmax); // don't repeat more than max_cnt
+            no := FindRepeated(opnd, BracesMax); // don't repeat more than max_cnt
             while no >= BracesMin do
             begin
               // If it could work, try it.
-              if (nextch = #0) or (reginput^ = nextch) then
+              if (nextch = #0) or (unaligned(regInput^) = nextch) then
               begin
-                {$IFDEF ComplexBraces}
-                System.Move(LoopStack, SavedLoopStack, SizeOf(LoopStack));
-                // ###0.925
-                SavedLoopStackIdx := LoopStackIdx;
-                {$ENDIF}
                 if MatchPrim(next) then
                 begin
                   Result := True;
                   Exit;
                 end;
-                {$IFDEF ComplexBraces}
-                System.Move(SavedLoopStack, LoopStack, SizeOf(LoopStack));
-                LoopStackIdx := SavedLoopStackIdx;
-                {$ENDIF}
+                if IsBacktrackingGroupAsAtom then
+                  Exit;
               end;
               Dec(no); // Couldn't or didn't - back up.
-              reginput := save + no;
+              regInput := save + no;
             end; { of while }
             Exit;
           end;
         end;
+
+      OP_STAR_POSS, OP_PLUS_POSS, OP_BRACES_POSS:
+        begin
+          // Lookahead to avoid useless match attempts when we know
+          // what character comes next.
+          nextch := #0;
+          if unaligned(next^) = OP_EXACTLY then
+            nextch := unaligned((next + REOpSz + RENextOffSz + RENumberSz)^);
+          opnd := scan + REOpSz + RENextOffSz;
+          case unaligned(scan^) of
+            OP_STAR_POSS:
+              begin
+                BracesMin := 0;
+                BracesMax := MaxInt;
+              end;
+            OP_PLUS_POSS:
+              begin
+                BracesMin := 1;
+                BracesMax := MaxInt;
+              end;
+            else
+              begin // braces
+                BracesMin := unaligned(PREBracesArg(AlignToPtr(scan + REOpSz + RENextOffSz))^);
+                BracesMax := unaligned(PREBracesArg(AlignToPtr(scan + REOpSz + RENextOffSz + REBracesArgSz))^);
+                Inc(opnd, 2 * REBracesArgSz);
+              end;
+          end;
+          no := FindRepeated(opnd, BracesMax);
+          if no >= BracesMin then
+            if (nextch = #0) or (unaligned(regInput^) = nextch) then begin
+              scan := next;
+              continue;
+            end;
+          Exit;
+        end;
+
       OP_EEND:
         begin
           Result := True; // Success!
           Exit;
         end;
-    else
+
+      {$IFDEF FastUnicodeData}
+      OP_ANYCATEGORY:
+        begin
+          if (regInput >= fInputCurrentEnd) then Exit;
+          if not MatchOneCharCategory(scan + REOpSz + RENextOffSz, regInput) then Exit;
+          {$IFDEF UNICODEEX}
+          IncUnicode(regInput);
+          {$ELSE}
+          Inc(regInput);
+          {$ENDIF}
+        end;
+
+      OP_NOTCATEGORY:
+        begin
+          if (regInput >= fInputCurrentEnd) then Exit;
+          if MatchOneCharCategory(scan + REOpSz + RENextOffSz, regInput) then Exit;
+          {$IFDEF UNICODEEX}
+          IncUnicode(regInput);
+          {$ELSE}
+          Inc(regInput);
+          {$ENDIF}
+        end;
+      {$ENDIF}
+
+      OP_RECUR:
+        begin
+          // call opcode start
+          if regRecursion < RegexMaxRecursion then
+          begin
+            Inc(regRecursion);
+            FillChar(GrpBounds[regRecursion].GrpStart[0], SizeOf(GrpBounds[regRecursion].GrpStart[0])*regNumBrackets, 0);
+            bound1 := MatchPrim(regCodeWork);
+            Dec(regRecursion);
+          end
+          else
+            bound1 := False;
+          if not bound1 then Exit;
+        end;
+
+      OP_SUBCALL:
+        begin
+          // call subroutine
+          no := unaligned(PReGroupIndex((scan + REOpSz + RENextOffSz))^);
+          no := GrpIndexes[no];
+          if no < 0 then Exit;
+          save := GrpOpCodes[no];
+          if save = nil then Exit;
+          if regRecursion < RegexMaxRecursion then
+          begin
+            Local.savedCurrentSubCalled := CurrentSubCalled;
+            CurrentSubCalled := no;
+            Inc(regRecursion);
+            FillChar(GrpBounds[regRecursion].GrpStart[0], SizeOf(GrpBounds[regRecursion].GrpStart[0])*regNumBrackets, 0);            
+            bound1 := MatchPrim(save);
+            Dec(regRecursion);
+            CurrentSubCalled := Local.savedCurrentSubCalled;            
+          end
+          else
+            bound1 := False;
+          if not bound1 then Exit;
+        end;
+
+    OP_ANYLINEBREAK:
       begin
-        Error(reeMatchPrimMemoryCorruption);
-        Exit;
+        if (regInput >= fInputCurrentEnd) or not IsAnyLineBreak(unaligned(regInput^)) then
+          Exit;
+        nextch := unaligned(regInput^);
+        Inc(regInput);
+        if (nextch = #13) and (regInput < fInputCurrentEnd) and (unaligned(regInput^) = #10) then
+          Inc(regInput);
       end;
+    {$IFDEF WITH_REGEX_ASSERT}
+    else
+      Error(reeMatchPrimMemoryCorruption);
+      Exit;      
+    {$ENDIF}      
     end; { of case scan^ }
     scan := next;
   end; { of while scan <> nil }
 
-  // We get here only if there's trouble -- normally "case EEND" is the
-  // terminating point.
-  Error(reeMatchPrimCorruptedPointers);
 end; { of function TRegExpr.MatchPrim
   -------------------------------------------------------------- }
 
-function TRegExpr.Exec(const AInputString: RegExprString): boolean;
+function TRegExpr.Exec(const AInputString: RegExprString): Boolean;
 begin
   InputString := AInputString;
-  Result := ExecPrim(1, False, False, False);
+  Result := ExecPrim(1, False, False, 0);
 end; { of function TRegExpr.Exec
   -------------------------------------------------------------- }
 
-
-function TRegExpr.Exec: boolean;
+{$IFDEF OverMeth}
+function TRegExpr.Exec: Boolean;
 var
-  SlowChecks: boolean;
+  SlowChecks: Boolean;
 begin
-  SlowChecks := Length(fInputString) < fSlowChecksSizeMax;
-  Result := ExecPrim(1, False, SlowChecks, False);
+  SlowChecks := fInputEnd - fInputStart < fSlowChecksSizeMax;
+  Result := ExecPrim(1, SlowChecks, False, 0);
 end; { of function TRegExpr.Exec
   -------------------------------------------------------------- }
 
-function TRegExpr.Exec(AOffset: integer): boolean;
+function TRegExpr.Exec(AOffset: Integer): Boolean;
 begin
-  Result := ExecPrim(AOffset, False, False, False);
+  Result := ExecPrim(AOffset, False, False, 0);
 end; { of function TRegExpr.Exec
   -------------------------------------------------------------- }
+{$ENDIF}
 
-
-function TRegExpr.ExecPos(AOffset: integer = 1): boolean;
+function TRegExpr.ExecPos(AOffset: Integer {$IFDEF DefParam} = 1{$ENDIF}): Boolean;
 begin
-  Result := ExecPrim(AOffset, False, False, False);
+  Result := ExecPrim(AOffset, False, False, 0);
 end; { of function TRegExpr.ExecPos
   -------------------------------------------------------------- }
 
-
-function TRegExpr.ExecPos(AOffset: integer; ATryOnce: boolean): boolean;
+{$IFDEF OverMeth}
+function TRegExpr.ExecPos(AOffset: Integer; ATryOnce, ABackward: Boolean): Boolean;
 begin
-  Result := ExecPrim(AOffset, ATryOnce, False, False);
+  if ATryOnce then
+    Result := ExecPrim(AOffset, False, ABackward, AOffset + 1)
+  else
+    Result := ExecPrim(AOffset, False, ABackward, 0);
 end;
 
-
-function TRegExpr.ExecPos(AOffset: integer; ATryOnce, aBackward: boolean): boolean;
+function TRegExpr.ExecPos(AOffset, ATryMatchOnlyStartingBefore: Integer): Boolean;
 begin
-  Result := ExecPrim(AOffset, ATryOnce, False, ABackward);
+  Result := ExecPrim(AOffset, False, False, ATryMatchOnlyStartingBefore);
 end;
+{$ENDIF}
 
-
-function TRegExpr.MatchAtOnePos(APos: PRegExprChar): boolean;
+function TRegExpr.MatchAtOnePos(APos: PRegExprChar): Boolean;
 begin
-  reginput := APos;
-  Result := MatchPrim(programm + REOpSz);
+  regInput := APos;
+  //regNestedCalls := 0;
+  fInputCurrentEnd := fInputEnd;
+  GrpBounds[0].GrpStart[0] := APos;
+  Result := MatchPrim(regCodeWork);
   if Result then
-  begin
-    startp[0] := APos;
-    endp[0] := reginput;
-  end;
+    Result := regInput >= GrpBounds[0].GrpStart[0];
+  if Result then
+    GrpBounds[0].GrpEnd[0] := regInput
+  else
+    GrpBounds[0].GrpStart[0] := nil;
 end;
 
 procedure TRegExpr.ClearMatches;
 begin
-  FillChar(startp, SizeOf(startp), 0);
-  FillChar(endp, SizeOf(endp), 0);
+  if FMatchesCleared then
+    exit;
+  FMatchesCleared := True;
+  if Length(GrpBounds[0].GrpStart) > 0 then
+    FillChar(GrpBounds[0].GrpStart[0], SizeOf(GrpBounds[0].GrpStart[0])*regNumBrackets, 0);
 end;
 
-procedure TRegExpr.ClearInternalIndexes;
-var
-  i: integer;
+procedure TRegExpr.ClearInternalExecData;
 begin
-  FillChar(startp, SizeOf(startp), 0);
-  FillChar(endp, SizeOf(endp), 0);
-  for i := 0 to NSUBEXP - 1 do
-    GrpIndexes[i] := -1;
-  GrpIndexes[0] := 0;
-  GrpCount := 0;
+  fLastError := reeOk;
+  FillChar(GrpBacktrackingAsAtom[0], SizeOf(GrpBacktrackingAsAtom[0])*regNumBrackets, 0);
+  IsBacktrackingGroupAsAtom := False;
+  {$IFDEF ComplexBraces}
+  // no loops started
+ CurrentLoopInfoListPtr := nil;
+  {$ENDIF}
+  LookAroundInfoList := nil;
+  CurrentSubCalled := -1;
+  regRecursion := 0;
 end;
 
-function TRegExpr.ExecPrim(AOffset: integer;
-  ATryOnce, ASlowChecks, ABackward: boolean): boolean;
+procedure TRegExpr.InitInternalGroupData;
 var
-  Ptr: PRegExprChar;
+  BndLen, i: Integer;
+begin
+  BndLen := GroupDataArraySize(regNumBrackets, Length(GrpBounds[0].GrpStart));
+  for i := low(GrpBounds) to high(GrpBounds) do begin
+    SetLength(GrpBounds[i].GrpStart, BndLen);
+    SetLength(GrpBounds[i].GrpEnd, BndLen);
+  end;
+
+  SetLength(GrpIndexes, GroupDataArraySize(regNumBrackets, Length(GrpIndexes)));
+  for i := 1 to regNumBrackets - 1 do
+    GrpIndexes[i] := -1;  
+  GrpIndexes[0] := 0;
+
+  SetLength(GrpOpCodes, GroupDataArraySize(regNumBrackets, Length(GrpOpCodes)));
+  SetLength(GrpBacktrackingAsAtom, GroupDataArraySize(regNumBrackets, Length(GrpBacktrackingAsAtom)));
+
+  GrpOpCodes[0] := nil;  
+end;
+
+function TRegExpr.ExecPrim(AOffset: Integer; ASlowChecks, ABackward: Boolean;
+  ATryMatchOnlyStartingBefore: Integer): Boolean;
+begin
+  if fRaiseForRuntimeError then begin
+    Result := ExecPrimProtected(AOffset, ASlowChecks, ABackward, ATryMatchOnlyStartingBefore);
+  end
+  else begin
+    try
+      Result := ExecPrimProtected(AOffset, ASlowChecks, ABackward, ATryMatchOnlyStartingBefore);
+    except
+      on E: EStackOverflow do begin
+        Result := False;
+        fLastError := reeLoopStackExceeded;
+        Error(reeLoopStackExceeded);
+      end;
+      on E: ERegExpr do begin
+        Result := False;
+        raise;
+      end;
+      else begin
+        fLastError := reeUnknown;
+        Error(reeUnknown);
+      end;
+    end;
+  end;
+end;
+
+function TRegExpr.ExecPrimProtected(AOffset: Integer; ASlowChecks,
+  ABackward: Boolean; ATryMatchOnlyStartingBefore: Integer): Boolean;
+var
+  Ptr, SearchEnd: PRegExprChar;
 begin
   Result := False;
 
@@ -4240,12 +6696,11 @@ begin
       Exit;
   end;
 
-  // Check InputString presence
-  if fInputString = '' then
+  if fInputEnd = fInputStart then
   begin
-    if EmptyInputRaisesError then
-      Error(reeNoInputStringSpecified);
-    Exit;
+    // Empty string can match e.g. '^$'
+    if regMustLen > 0 then
+      Exit;
   end;
 
   // Check that the start position is not negative
@@ -4254,33 +6709,43 @@ begin
     Error(reeOffsetMustBePositive);
     Exit;
   end;
-
-  // Check that the start position is not longer than the line
-  // If so then exit with nothing found
-  if AOffset > (Length(fInputString) + 1) // for matching empty string after last char.
-  then
+  if (ATryMatchOnlyStartingBefore > 0) and (AOffset >= ATryMatchOnlyStartingBefore) then
     Exit;
 
+  // Check that the start position is not longer than the line
+  if (AOffset - 1) > (fInputEnd - fInputStart) then
+    Exit;
+
+  ClearInternalExecData;
+
   Ptr := fInputStart + AOffset - 1;
+  fInputContinue := Ptr;
 
   // If there is a "must appear" string, look for it.
   if ASlowChecks then
-    if regmustString <> '' then
-      if Pos(regmustString, fInputString) = 0 then Exit;
+    if regMustString <> '' then
+      if StrLPos(fInputStart, PRegExprChar(regMustString), fInputEnd - fInputStart, length(regMustString)) = nil then
+        exit;
 
-  {$IFDEF ComplexBraces}
-  // no loops started
-  LoopStackIdx := 0; // ###0.925
+  {$IFDEF RegExpWithStackOverflowCheck_DecStack_Frame}
+  StackLimit := StackBottom;
+  if StackLimit <> nil then
+    StackLimit := StackLimit + 36000; // Add for any calls within the current MatchPrim // FPC has "STACK_MARGIN = 16384;", but we need to call Error, ..., raise
   {$ENDIF}
 
+  FMatchesCleared := False;
   // ATryOnce or anchored match (it needs to be tried only once).
-  if ATryOnce or (reganchored <> #0) then
+  if (ATryMatchOnlyStartingBefore = AOffset + 1) or (regAnchored in [raBOL, raOnlyOnce, raContinue]) then
   begin
+    case regAnchored of
+      raBOL: if AOffset > 1 then Exit; // can't match the BOL
+      raEOL: Ptr := fInputEnd;
+    end;
     {$IFDEF UseFirstCharSet}
-    {$IFDEF UniCode}
-    if Ord(Ptr^) <= $FF then
-    {$ENDIF}
-      if not FirstCharArray[byte(Ptr^)] then
+    if (Ptr < fInputEnd)
+    {$IFDEF UnicodeRE} and (Ord(Ptr^) <= $FF)  {$ENDIF}
+    then
+      if not FirstCharArray[Byte(Ptr^)] then
         Exit;
     {$ENDIF}
 
@@ -4289,53 +6754,61 @@ begin
   end;
 
   // Messy cases: unanchored match.
-  if ABackward then
-    Inc(Ptr, 2)
-  else
-    Dec(Ptr);
-  repeat
-    if ABackward then
-    begin
+  if ABackward then begin
+    Inc(Ptr, 2);
+    repeat
       Dec(Ptr);
       if Ptr < fInputStart then
         Exit;
-    end
-    else
-    begin
-      Inc(Ptr);
-      if Ptr > fInputEnd then
+
+      {$IFDEF UseFirstCharSet}
+      {$IFDEF UnicodeRE}
+      if Ord(Ptr^) <= $FF then
+      {$ENDIF}
+        if not FirstCharArray[byte(Ptr^)] then
+          Continue;
+      {$ENDIF}
+
+      Result := MatchAtOnePos(Ptr);
+      // Exit on a match or after testing the end-of-string
+      if Result then
         Exit;
-    end;
+    until False;
+  end
+  else begin
+    Dec(Ptr);
+    SearchEnd := fInputEnd - FMinMatchLen;
+    if (ATryMatchOnlyStartingBefore > 0) and (fInputStart + ATryMatchOnlyStartingBefore < SearchEnd) then
+      SearchEnd := fInputStart + ATryMatchOnlyStartingBefore - 2;
+    repeat
+      Inc(Ptr);
+      if Ptr > SearchEnd then
+        Exit;
 
-    {$IFDEF UseFirstCharSet}
-    {$IFDEF UniCode}
-    if Ord(Ptr^) <= $FF then
-    {$ENDIF}
-      if not FirstCharArray[byte(Ptr^)] then
-        Continue;
-    {$ENDIF}
+      {$IFDEF UseFirstCharSet}
+      {$IFDEF UnicodeRE}
+      if Ord(Ptr^) <= $FF then
+      {$ENDIF}
+        if not FirstCharArray[byte(Ptr^)] then
+          Continue;
+      {$ENDIF}
 
-    Result := MatchAtOnePos(Ptr);
-    // Exit on a match or after testing the end-of-string
-    if Result then
-      Exit;
-  until False;
+      Result := MatchAtOnePos(Ptr);
+      // Exit on a match or after testing the end-of-string
+      if Result then
+        Exit;
+    until False;
+  end;
 end; { of function TRegExpr.ExecPrim
   -------------------------------------------------------------- }
 
-
-function TRegExpr.ExecNext: boolean;
-begin
-  Result:=ExecNext(False);
-end;
-
-function TRegExpr.ExecNext(ABackward: boolean): boolean;
+function TRegExpr.ExecNext(ABackward: Boolean {$IFDEF DefParam} = False{$ENDIF}): Boolean;
 var
   PtrBegin, PtrEnd: PRegExprChar;
   Offset: PtrInt;
 begin
-  PtrBegin := startp[0];
-  PtrEnd := endp[0];
+  PtrBegin := GrpBounds[0].GrpStart[0];
+  PtrEnd := GrpBounds[0].GrpEnd[0];
   if (PtrBegin = nil) or (PtrEnd = nil) then
   begin
     Error(reeExecNextWithoutExec);
@@ -4348,9 +6821,8 @@ begin
   if PtrBegin = PtrEnd then
     Inc(Offset);
 
-  Result := ExecPrim(Offset, False, False, ABackward);
+  Result := ExecPrim(Offset, False, ABackward, 0);
 end; { of function TRegExpr.ExecNext
-
   -------------------------------------------------------------- }
 
 procedure TRegExpr.SetInputString(const AInputString: RegExprString);
@@ -4358,13 +6830,23 @@ begin
   ClearMatches;
 
   fInputString := AInputString;
-  UniqueString(fInputString);
+  //UniqueString(fInputString);
 
   fInputStart := PRegExprChar(fInputString);
   fInputEnd := fInputStart + Length(fInputString);
-end; { of procedure TRegExpr.SetInputString
-  -------------------------------------------------------------- }
+  fInputContinue := fInputStart;
+end;
 
+procedure TRegExpr.SetInputRange(AStart, AEnd, AContinueAnchor: PRegExprChar);
+begin
+  ClearMatches;
+  fInputString := '';
+  fInputStart := AStart;
+  fInputEnd := AEnd;
+  fInputContinue := AContinueAnchor;
+end;
+
+{$IFDEF UseLineSep}
 procedure TRegExpr.SetLineSeparators(const AStr: RegExprString);
 begin
   if AStr <> fLineSeparators then
@@ -4375,72 +6857,32 @@ begin
   end;
 end; { of procedure TRegExpr.SetLineSeparators
   -------------------------------------------------------------- }
-  
-procedure TRegExpr.SetLinePairedSeparator(const AStr: RegExprString);
-begin
-  if Length(AStr) = 2 then
-  begin
-    if AStr[1] = AStr[2] then
-    begin
-      // it's impossible for our 'one-point' checking to support
-      // two chars separator for identical chars
-      Error(reeBadLinePairedSeparator);
-      Exit;
-    end;
-    if not fLinePairedSeparatorAssigned or (AStr[1] <> fLinePairedSeparatorHead)
-      or (AStr[2] <> fLinePairedSeparatorTail) then
-    begin
-      fLinePairedSeparatorAssigned := True;
-      fLinePairedSeparatorHead := AStr[1];
-      fLinePairedSeparatorTail := AStr[2];
-      InvalidateProgramm;
-    end;
-  end
-  else if Length(AStr) = 0 then
-  begin
-    if fLinePairedSeparatorAssigned then
-    begin
-      fLinePairedSeparatorAssigned := False;
-      InvalidateProgramm;
-    end;
-  end
-  else
-    Error(reeBadLinePairedSeparator);
-end; { of procedure TRegExpr.SetLinePairedSeparator
-  -------------------------------------------------------------- }
+{$ENDIF}
 
-function TRegExpr.GetLinePairedSeparator: RegExprString;
+procedure TRegExpr.SetUsePairedBreak(AValue: Boolean);
 begin
-  if fLinePairedSeparatorAssigned then
+  if AValue <> fUsePairedBreak then
   begin
-    {$IFDEF UniCode}
-    // Here is some UniCode 'magic'
-    // If You do know better decision to concatenate
-    // two WideChars, please, let me know!
-    Result := fLinePairedSeparatorHead; // ###0.947
-    Result := Result + fLinePairedSeparatorTail;
-    {$ELSE}
-    Result := fLinePairedSeparatorHead + fLinePairedSeparatorTail;
-    {$ENDIF}
-  end
-  else
-    Result := '';
-end; { of function TRegExpr.GetLinePairedSeparator
-  -------------------------------------------------------------- }
+    fUsePairedBreak := AValue;
+    InvalidateProgramm;
+  end;
+end;
 
 function TRegExpr.Substitute(const ATemplate: RegExprString): RegExprString;
 // perform substitutions after a regexp match
 var
   TemplateBeg, TemplateEnd: PRegExprChar;
 
-  function ParseVarName(var APtr: PRegExprChar): integer;
-  // extract name of variable (digits, may be enclosed with
-  // curly braces) from APtr^, uses TemplateEnd !!!
+  function ParseVarName(var APtr: PRegExprChar): Integer;
+  // extract name of variable: $1 or ${1} or ${name}
+  // from APtr^, uses TemplateEnd
   var
     p: PRegExprChar;
-    Delimited: boolean;
+    Delimited: Boolean;
+    GrpName: RegExprString;
   begin
     Result := 0;
+    GrpName := '';
     p := APtr;
     Delimited := (p < TemplateEnd) and (p^ = '{');
     if Delimited then
@@ -4448,11 +6890,23 @@ var
     if (p < TemplateEnd) and (p^ = '&') then
       Inc(p) // this is '$&' or '${&}'
     else
-      while (p < TemplateEnd) and IsDigitChar(p^) do
+    begin
+      if IsDigitChar(p^) then
       begin
-        Result := Result * 10 + (Ord(p^) - Ord('0')); // ###0.939
-        Inc(p);
+        while (p < TemplateEnd) and IsDigitChar(p^) do
+        begin
+          Result := Result * 10 + (Ord(p^) - Ord('0'));
+          Inc(p);
+        end
+      end
+      else
+      if Delimited then
+      begin
+        FindGroupName(p, TemplateEnd, '}', GrpName);
+        Result := GrpNames.MatchIndexFromName(GrpName);
+        Inc(p, Length(GrpName));
       end;
+    end;
     if Delimited then
       if (p < TemplateEnd) and (p^ = '}') then
         Inc(p) // skip right curly brace
@@ -4463,26 +6917,32 @@ var
     APtr := p;
   end;
 
+  procedure FindSubstGroupIndex(var p: PRegExprChar; var Idx: Integer; var NumberFound: Boolean);
+  begin
+    Idx := ParseVarName(p);
+    NumberFound := Idx >= 0;
+    if NumberFound and (Idx <= High(GrpIndexes)) then
+      Idx := GrpIndexes[Idx]
+    else
+      Idx := -1;
+  end;
+
 type
   TSubstMode = (smodeNormal, smodeOneUpper, smodeOneLower, smodeAllUpper, smodeAllLower);
 var
   Mode: TSubstMode;
   p, p0, p1, ResultPtr: PRegExprChar;
-  ResultLen, n: integer;
+  ResultLen, n: Integer;
   Ch, QuotedChar: REChar;
+  GroupFound: Boolean;
 begin
   // Check programm and input string
   if not IsProgrammOk then
     Exit;
-  if fInputString = '' then
-  begin
-    if EmptyInputRaisesError then
-      Error(reeNoInputStringSpecified);
-    Exit;
-  end;
-  // Prepare for working
+  // Note: don't check for empty fInputString, it's valid case,
+  // e.g. user needs to replace regex "\b" to "_", it's zero match length
   if ATemplate = '' then
-  begin // prevent nil pointers
+  begin
     Result := '';
     Exit;
   end;
@@ -4496,15 +6956,13 @@ begin
     Ch := p^;
     Inc(p);
     n := -1;
-    if Ch = '$' then
+    GroupFound := False;
+    if Ch = SubstituteGroupChar then
+      FindSubstGroupIndex(p, n, GroupFound);
+    if GroupFound then
     begin
-      n := ParseVarName(p);
-      if (n >= 0) and (n <= High(GrpIndexes)) then
-        n := GrpIndexes[n];
-    end;
-    if n >= 0 then
-    begin
-      Inc(ResultLen, endp[n] - startp[n]);
+      if (n >= 0) and (GrpBounds[0].GrpStart[n] <> nil) then
+        Inc(ResultLen, GrpBounds[0].GrpEnd[n] - GrpBounds[0].GrpStart[n]);
     end
     else
     begin
@@ -4514,7 +6972,7 @@ begin
         Inc(p);
         case Ch of
           'n':
-            Inc(ResultLen, Length(FReplaceLineEnd));
+            Inc(ResultLen, Length(fReplaceLineEnd));
           'u', 'l', 'U', 'L': { nothing }
             ;
           'x':
@@ -4555,16 +7013,21 @@ begin
     Inc(p);
     p1 := p;
     n := -1;
-    if Ch = '$' then
+    GroupFound := False;
+    if Ch = SubstituteGroupChar then
+      FindSubstGroupIndex(p, n, GroupFound);
+    if GroupFound then
     begin
-      n := ParseVarName(p);
-      if (n >= 0) and (n <= High(GrpIndexes)) then
-        n := GrpIndexes[n];
-    end;
-    if (n >= 0) then
-    begin
-      p0 := startp[n];
-      p1 := endp[n];
+      if n >= 0 then
+      begin
+        p0 := GrpBounds[0].GrpStart[n];
+        if p0 = nil then
+          p1 := nil
+        else        
+          p1 := GrpBounds[0].GrpEnd[n];
+      end
+      else
+        p1 := p0;
     end
     else
     begin
@@ -4575,14 +7038,14 @@ begin
         case Ch of
           'n':
             begin
-              p0 := PRegExprChar(FReplaceLineEnd);
-              p1 := p0 + Length(FReplaceLineEnd);
+              p0 := PRegExprChar(fReplaceLineEnd);
+              p1 := p0 + Length(fReplaceLineEnd);
             end;
           'x', 't', 'r', 'f', 'a', 'e':
             begin
               p := p - 1;
               // UnquoteChar expects the escaped char under the pointer
-              QuotedChar := UnQuoteChar(p);
+              QuotedChar := UnQuoteChar(p, TemplateEnd);
               p := p + 1;
               // Skip after last part of the escaped sequence - UnquoteChar stops on the last symbol of it
               p0 := @QuotedChar;
@@ -4609,10 +7072,8 @@ begin
               p1 := p0;
             end;
         else
-          begin
-            Inc(p0);
-            Inc(p1);
-          end;
+          Inc(p0);
+          Inc(p1);
         end;
       end
     end;
@@ -4667,7 +7128,7 @@ end; { of procedure TRegExpr.Split
 
 function TRegExpr.Replace(const AInputStr: RegExprString;
   const AReplaceStr: RegExprString;
-  AUseSubstitution: boolean = False): RegExprString;
+  AUseSubstitution: Boolean{$IFDEF DefParam} = False{$ENDIF}): RegExprString;
 var
   PrevPos: PtrInt;
 begin
@@ -4676,7 +7137,7 @@ begin
   if Exec(AInputStr) then
     repeat
       Result := Result + System.Copy(AInputStr, PrevPos, MatchPos[0] - PrevPos);
-      if AUseSubstitution // ###0.946
+      if AUseSubstitution
       then
         Result := Result + Substitute(AReplaceStr)
       else
@@ -4704,14 +7165,14 @@ begin
 end; { of function TRegExpr.ReplaceEx
   -------------------------------------------------------------- }
 
-
+{$IFDEF OverMeth}
 function TRegExpr.Replace(const AInputStr: RegExprString;
   AReplaceFunc: TRegExprReplaceFunction): RegExprString;
 begin
   Result := ReplaceEx(AInputStr, AReplaceFunc);
 end; { of function TRegExpr.Replace
   -------------------------------------------------------------- }
-
+{$ENDIF}
 { ============================================================= }
 { ====================== Debug section ======================== }
 { ============================================================= }
@@ -4724,220 +7185,330 @@ var
   opnd: PRegExprChar;
   Oper: TREOp;
   ch: REChar;
-  min_cnt, i: integer;
-  TempSet: TRegExprCharset;
+  min_cnt: Integer;
+  {$IFDEF UseLineSep}
+  i: Integer;
+  {$ENDIF}
+  TempSet, TmpFirstCharSet: TRegExprCharset;
 begin
   TempSet := [];
   scan := prog;
   while scan <> nil do
   begin
-    Next := regnext(scan);
-    Oper := PREOp(scan)^;
+    Next := regNextQuick(scan);
+    Oper := unaligned(PREOp(scan)^);
     case Oper of
       OP_BSUBEXP,
-      OP_BSUBEXPCI:
+      OP_BSUBEXP_CI:
         begin
           // we cannot optimize r.e. if it starts with back reference
-          FirstCharSet := RegExprAllSet; //###0.930
+          FirstCharSet := RegExprAllSet;
           Exit;
         end;
+
       OP_BOL,
-      OP_BOLML:
-        ; // Exit; //###0.937
+      OP_BOL_ML,
+      OP_CONTINUE_POS,
+      OP_RESET_MATCHPOS:
+        ; // Exit;
+
       OP_EOL,
-      OP_EOLML:
-        begin //###0.948 was empty in 0.947, was EXIT in 0.937
+      OP_EOL2,
+      OP_EOL_ML:
+        begin
           Include(FirstCharSet, 0);
           if ModifierM then
+          begin
+            {$IFDEF UseLineSep}
             for i := 1 to Length(LineSeparators) do
-              Include(FirstCharSet, byte(LineSeparators[i]));
+              Include(FirstCharSet, Byte(LineSeparators[i]));
+            {$ELSE}
+            FirstCharSet := FirstCharSet + RegExprLineSeparatorsSet;
+            {$ENDIF}
+          end;
           Exit;
         end;
+
       OP_BOUND,
       OP_NOTBOUND:
-        ; //###0.943 ?!!
+        ;
+
       OP_ANY,
-      OP_ANYML:
-        begin // we can better define ANYML !!!
-          FirstCharSet := RegExprAllSet; //###0.930
+      OP_ANY_ML:
+        begin // we can better define ANYML
+          FirstCharSet := RegExprAllSet;
           Exit;
         end;
+
       OP_ANYDIGIT:
         begin
           FirstCharSet := FirstCharSet + RegExprDigitSet;
           Exit;
         end;
+
       OP_NOTDIGIT:
         begin
           FirstCharSet := FirstCharSet + (RegExprAllSet - RegExprDigitSet);
           Exit;
         end;
+
       OP_ANYLETTER:
         begin
           GetCharSetFromWordChars(TempSet);
           FirstCharSet := FirstCharSet + TempSet;
           Exit;
         end;
+
       OP_NOTLETTER:
         begin
           GetCharSetFromWordChars(TempSet);
           FirstCharSet := FirstCharSet + (RegExprAllSet - TempSet);
           Exit;
         end;
+
       OP_ANYSPACE:
         begin
           GetCharSetFromSpaceChars(TempSet);
           FirstCharSet := FirstCharSet + TempSet;
           Exit;
         end;
+
       OP_NOTSPACE:
         begin
           GetCharSetFromSpaceChars(TempSet);
           FirstCharSet := FirstCharSet + (RegExprAllSet - TempSet);
           Exit;
         end;
+
       OP_ANYVERTSEP:
         begin
           FirstCharSet := FirstCharSet + RegExprLineSeparatorsSet;
           Exit;
         end;
+
       OP_NOTVERTSEP:
         begin
           FirstCharSet := FirstCharSet + (RegExprAllSet - RegExprLineSeparatorsSet);
           Exit;
         end;
+
       OP_ANYHORZSEP:
         begin
           FirstCharSet := FirstCharSet + RegExprHorzSeparatorsSet;
           Exit;
         end;
+
       OP_NOTHORZSEP:
         begin
           FirstCharSet := FirstCharSet + (RegExprAllSet - RegExprHorzSeparatorsSet);
           Exit;
         end;
-      OP_EXACTLYCI:
+
+      OP_EXACTLY_CI:
         begin
-          ch := (scan + REOpSz + RENextOffSz + RENumberSz)^;
-          {$IFDEF UniCode}
+          ch := unaligned((scan + REOpSz + RENextOffSz + RENumberSz)^);
+          {$IFDEF UnicodeRE}
           if Ord(ch) <= $FF then
           {$ENDIF}
           begin
-            Include(FirstCharSet, byte(ch));
-            Include(FirstCharSet, byte(InvertCase(ch)));
+            Include(FirstCharSet, Byte(ch));
+            Include(FirstCharSet, Byte(InvertCase(ch)));
           end;
           Exit;
         end;
+
       OP_EXACTLY:
         begin
-          ch := (scan + REOpSz + RENextOffSz + RENumberSz)^;
-          {$IFDEF UniCode}
+          ch := unaligned((scan + REOpSz + RENextOffSz + RENumberSz)^);
+          {$IFDEF UnicodeRE}
           if Ord(ch) <= $FF then
           {$ENDIF}
-            Include(FirstCharSet, byte(ch));
+            Include(FirstCharSet, Byte(ch));
           Exit;
         end;
+
       OP_ANYOF:
         begin
           GetCharSetFromCharClass(scan + REOpSz + RENextOffSz, False, TempSet);
           FirstCharSet := FirstCharSet + TempSet;
           Exit;
         end;
+
       OP_ANYBUT:
         begin
           GetCharSetFromCharClass(scan + REOpSz + RENextOffSz, False, TempSet);
           FirstCharSet := FirstCharSet + (RegExprAllSet - TempSet);
           Exit;
         end;
-      OP_ANYOFCI:
+
+      OP_ANYOF_CI:
         begin
           GetCharSetFromCharClass(scan + REOpSz + RENextOffSz, True, TempSet);
           FirstCharSet := FirstCharSet + TempSet;
           Exit;
         end;
-      OP_ANYBUTCI:
+
+      OP_ANYBUT_CI:
         begin
           GetCharSetFromCharClass(scan + REOpSz + RENextOffSz, True, TempSet);
           FirstCharSet := FirstCharSet + (RegExprAllSet - TempSet);
           Exit;
         end;
+
       OP_NOTHING:
         ;
       OP_COMMENT:
         ;
       OP_BACK:
-        ;
-      Succ(OP_OPEN) .. TREOp(Ord(OP_OPEN) + NSUBEXP - 1):
-        begin //###0.929
-          FillFirstCharSet(Next);
-          Exit;
-        end;
-      Succ(OP_CLOSE) .. TREOp(Ord(OP_CLOSE) + NSUBEXP - 1):
-        begin //###0.929
-          FillFirstCharSet(Next);
-          Exit;
-        end;
-      OP_BRANCH:
         begin
-          if (PREOp(Next)^ <> OP_BRANCH) // No choice.
-          then
-            Next := scan + REOpSz + RENextOffSz // Avoid recursion.
-          else
-          begin
-            repeat
-              FillFirstCharSet(scan + REOpSz + RENextOffSz);
-              scan := regnext(scan);
-            until (scan = nil) or (PREOp(scan)^ <> OP_BRANCH);
-            Exit;
-          end;
+          // No point to rescan the code again
+          Next := PRegExprChar(AlignToPtr(scan + 1)) + RENextOffSz;;
         end;
+
+      OP_OPEN, OP_OPEN_ATOMIC:
+        begin
+          FillFirstCharSet(Next);
+          Exit;
+        end;
+
+      OP_CLOSE, OP_CLOSE_ATOMIC:
+        begin
+          FillFirstCharSet(Next);
+          Exit;
+        end;
+
+      OP_LOOKAHEAD:
+        begin
+          opnd := PRegExprChar(AlignToPtr(Next + 1)) + RENextOffSz;
+          Next := regNextQuick(Next);
+          FillFirstCharSet(Next);
+          if opnd^ = OP_LOOKAROUND_OPTIONAL then
+            Exit;
+
+          Next := PRegExprChar(AlignToPtr(scan + 1)) + RENextOffSz;
+          TmpFirstCharSet := FirstCharSet;
+          FirstCharSet := [];
+          FillFirstCharSet(Next);
+
+          if TmpFirstCharSet = [] then
+            exit;
+          if FirstCharSet = [] then
+            FirstCharSet := TmpFirstCharSet
+          else
+            FirstCharSet := FirstCharSet * TmpFirstCharSet;
+          exit;
+        end;
+
+      OP_LOOKAHEAD_NEG,
+      OP_LOOKBEHIND, OP_LOOKBEHIND_NEG:
+        begin
+          Next := PRegExprChar(AlignToPtr(Next + 1)) + RENextOffSz;
+        end;
+
+      OP_LOOKAHEAD_END, OP_LOOKBEHIND_END:
+        begin
+          Exit;
+        end;
+
+      OP_LOOKAROUND_OPTIONAL:
+        begin
+          Next := PRegExprChar(AlignToPtr(scan + 1)) + RENextOffSz;
+        end;
+
+      OP_BRANCH, OP_GBRANCH, OP_GBRANCH_EX, OP_GBRANCH_EX_CI:
+        begin
+          repeat
+            TmpFirstCharSet := FirstCharSet;
+            FirstCharSet := [];
+            FillFirstCharSet(scan + REOpSz + RENextOffSz + REBranchArgSz);
+            FirstCharSet := FirstCharSet + TmpFirstCharSet;
+            scan := regNextQuick(scan);
+          until (scan = nil) or
+            ( (unaligned(PREOp(scan)^) <> OP_BRANCH) and (unaligned(PREOp(Next)^) <> OP_GBRANCH) and
+              (unaligned(PREOp(scan)^) <> OP_GBRANCH_EX) and (unaligned(PREOp(scan)^) <> OP_GBRANCH_EX_CI) );
+          Exit;
+        end;
+
       {$IFDEF ComplexBraces}
       OP_LOOPENTRY:
-        begin //###0.925
-          //LoopStack [LoopStackIdx] := 0; //###0.940 line removed
-          FillFirstCharSet(Next); // execute LOOP
-          Exit;
+        begin
+          min_cnt := unaligned(PREBracesArg(AlignToPtr(Next + REOpSz + RENextOffSz))^);
+          if min_cnt = 0 then begin
+            opnd := regNext(Next);
+            FillFirstCharSet(opnd); // FirstChar may be after loop
+          end;
+          Next := PRegExprChar(AlignToPtr(scan + 1)) + RENextOffSz;
         end;
+
       OP_LOOP,
-      OP_LOOPNG:
-        begin //###0.940
-          opnd := scan + PRENextOff(AlignToPtr(scan + REOpSz + RENextOffSz + REBracesArgSz * 2))^;
-          min_cnt := PREBracesArg(AlignToPtr(scan + REOpSz + RENextOffSz))^;
-          FillFirstCharSet(opnd);
+      OP_LOOP_NG,
+      OP_LOOP_POSS:
+        begin
+          min_cnt := unaligned(PREBracesArg(AlignToPtr(scan + REOpSz + RENextOffSz))^);
           if min_cnt = 0 then
-            FillFirstCharSet(Next);
-          Exit;
+            Exit;
+          // zero width loop
         end;
       {$ENDIF}
+
       OP_STAR,
-      OP_STARNG: //###0.940
+      OP_STAR_NG,
+      OP_STAR_POSS:
         FillFirstCharSet(scan + REOpSz + RENextOffSz);
+
       OP_PLUS,
-      OP_PLUSNG:
-        begin //###0.940
+      OP_PLUS_NG,
+      OP_PLUS_POSS:
+        begin
           FillFirstCharSet(scan + REOpSz + RENextOffSz);
           Exit;
         end;
+
       OP_BRACES,
-      OP_BRACESNG:
-        begin //###0.940
+      OP_BRACES_NG,
+      OP_BRACES_POSS:
+        begin
           opnd := scan + REOpSz + RENextOffSz + REBracesArgSz * 2;
-          min_cnt := PREBracesArg(AlignToPtr(scan + REOpSz + RENextOffSz))^; // BRACES
+          min_cnt := unaligned(PREBracesArg(AlignToPtr(scan + REOpSz + RENextOffSz))^); // BRACES
           FillFirstCharSet(opnd);
           if min_cnt > 0 then
             Exit;
         end;
+
       OP_EEND:
         begin
-          FirstCharSet := RegExprAllSet; //###0.948
+          FirstCharSet := RegExprAllSet;
           Exit;
         end;
-      else
+
+      OP_ANYCATEGORY,
+      OP_NOTCATEGORY:
         begin
+          FirstCharSet := RegExprAllSet;
+          Exit;
+        end;
+
+      OP_RECUR,
+      OP_SUBCALL:
+        begin
+          // we cannot optimize // TODO: lookup the called group
+          FirstCharSet := RegExprAllSet; 
+          Exit;        
+        end;
+
+      OP_ANYLINEBREAK:
+        begin
+          Include(FirstCharSet, Byte(10));
+          Include(FirstCharSet, Byte(13));
+          Include(FirstCharSet, Byte($0B));
+          Include(FirstCharSet, Byte($0C));
+          Include(FirstCharSet, Byte($85));
+        end;
+        
+      else
           fLastErrorOpcode := Oper;
           Error(reeUnknownOpcodeInFillFirst);
           Exit;
-        end;
     end; { of case scan^}
     scan := Next;
   end; { of while scan <> nil}
@@ -4947,13 +7518,13 @@ end; { of procedure FillFirstCharSet
 
 procedure TRegExpr.InitCharCheckers;
 var
-  Cnt: integer;
+  Cnt: Integer;
   //
-  function Add(AChecker: TRegExprCharChecker): byte;
+  function Add(AChecker: TRegExprCharChecker): Byte;
   begin
     Inc(Cnt);
     if Cnt > High(CharCheckers) then
-      raise Exception.Create('Too small CharCheckers array');
+      Error(reeTooSmallCheckersArray);
     CharCheckers[Cnt - 1] := AChecker;
     Result := Cnt - 1;
   end;
@@ -4975,6 +7546,7 @@ begin
   //CheckerIndex_AllAZ := Add(CharChecker_AllAZ);
   CheckerIndex_LowerAZ := Add(CharChecker_LowerAZ);
   CheckerIndex_UpperAZ := Add(CharChecker_UpperAZ);
+  CheckerIndex_AnyLineBreak := Add(CharChecker_AnyLineBreak);
 
   SetLength(CharCheckerInfos, 3);
   with CharCheckerInfos[0] do
@@ -4997,57 +7569,62 @@ begin
   end;
 end;
 
-function TRegExpr.CharChecker_Word(ch: REChar): boolean;
+function TRegExpr.CharChecker_Word(ch: REChar): Boolean;
 begin
   Result := IsWordChar(ch);
 end;
 
-function TRegExpr.CharChecker_NotWord(ch: REChar): boolean;
+function TRegExpr.CharChecker_NotWord(ch: REChar): Boolean;
 begin
   Result := not IsWordChar(ch);
 end;
 
-function TRegExpr.CharChecker_Space(ch: REChar): boolean;
+function TRegExpr.CharChecker_Space(ch: REChar): Boolean;
 begin
   Result := IsSpaceChar(ch);
 end;
 
-function TRegExpr.CharChecker_NotSpace(ch: REChar): boolean;
+function TRegExpr.CharChecker_NotSpace(ch: REChar): Boolean;
 begin
   Result := not IsSpaceChar(ch);
 end;
 
-function TRegExpr.CharChecker_Digit(ch: REChar): boolean;
+function TRegExpr.CharChecker_Digit(ch: REChar): Boolean;
 begin
   Result := IsDigitChar(ch);
 end;
 
-function TRegExpr.CharChecker_NotDigit(ch: REChar): boolean;
+function TRegExpr.CharChecker_NotDigit(ch: REChar): Boolean;
 begin
   Result := not IsDigitChar(ch);
 end;
 
-function TRegExpr.CharChecker_VertSep(ch: REChar): boolean;
+function TRegExpr.CharChecker_VertSep(ch: REChar): Boolean;
 begin
-  Result := IsLineSeparator(ch);
+  Result := IsVertLineSeparator(ch);
 end;
 
-function TRegExpr.CharChecker_NotVertSep(ch: REChar): boolean;
+function TRegExpr.CharChecker_NotVertSep(ch: REChar): Boolean;
 begin
-  Result := not IsLineSeparator(ch);
+  Result := not IsVertLineSeparator(ch);
 end;
 
-function TRegExpr.CharChecker_HorzSep(ch: REChar): boolean;
+function TRegExpr.CharChecker_AnyLineBreak(ch: REChar): Boolean;
+begin
+  Result := IsAnyLineBreak(ch);
+end;
+
+function TRegExpr.CharChecker_HorzSep(ch: REChar): Boolean;
 begin
   Result := IsHorzSeparator(ch);
 end;
 
-function TRegExpr.CharChecker_NotHorzSep(ch: REChar): boolean;
+function TRegExpr.CharChecker_NotHorzSep(ch: REChar): Boolean;
 begin
   Result := not IsHorzSeparator(ch);
 end;
 
-function TRegExpr.CharChecker_LowerAZ(ch: REChar): boolean;
+function TRegExpr.CharChecker_LowerAZ(ch: REChar): Boolean;
 begin
   case ch of
     'a' .. 'z':
@@ -5057,7 +7634,7 @@ begin
   end;
 end;
 
-function TRegExpr.CharChecker_UpperAZ(ch: REChar): boolean;
+function TRegExpr.CharChecker_UpperAZ(ch: REChar): Boolean;
 begin
   case ch of
     'A' .. 'Z':
@@ -5078,18 +7655,22 @@ begin
       Result := 'BOL';
     OP_EOL:
       Result := 'EOL';
-    OP_BOLML:
-      Result := 'BOLML';
-    OP_EOLML:
-      Result := 'EOLML';
+    OP_EOL2:
+      Result := 'EOL2';
+    OP_BOL_ML:
+      Result := 'BOL_ML';
+    OP_CONTINUE_POS:
+      Result := 'CONTINUE_POS';
+    OP_EOL_ML:
+      Result := 'EOL_ML';
     OP_BOUND:
-      Result := 'BOUND'; // ###0.943
+      Result := 'BOUND';
     OP_NOTBOUND:
-      Result := 'NOTBOUND'; // ###0.943
+      Result := 'NOTBOUND';
     OP_ANY:
       Result := 'ANY';
-    OP_ANYML:
-      Result := 'ANYML'; // ###0.941
+    OP_ANY_ML:
+      Result := 'ANY_ML';
     OP_ANYLETTER:
       Result := 'ANYLETTER';
     OP_NOTLETTER:
@@ -5114,16 +7695,22 @@ begin
       Result := 'ANYOF';
     OP_ANYBUT:
       Result := 'ANYBUT';
-    OP_ANYOFCI:
-      Result := 'ANYOF/CI';
-    OP_ANYBUTCI:
-      Result := 'ANYBUT/CI';
+    OP_ANYOF_CI:
+      Result := 'ANYOF_CI';
+    OP_ANYBUT_CI:
+      Result := 'ANYBUT_CI';
     OP_BRANCH:
       Result := 'BRANCH';
+    OP_GBRANCH:
+      Result := 'G_BRANCH';
+    OP_GBRANCH_EX:
+      Result := 'G_BRANCH_EX';
+    OP_GBRANCH_EX_CI:
+      Result := 'G_BRANCH_EX_CI';
     OP_EXACTLY:
       Result := 'EXACTLY';
-    OP_EXACTLYCI:
-      Result := 'EXACTLY/CI';
+    OP_EXACTLY_CI:
+      Result := 'EXACTLY_CI';
     OP_NOTHING:
       Result := 'NOTHING';
     OP_COMMENT:
@@ -5134,12 +7721,30 @@ begin
       Result := 'END';
     OP_BSUBEXP:
       Result := 'BSUBEXP';
-    OP_BSUBEXPCI:
-      Result := 'BSUBEXP/CI';
-    Succ(OP_OPEN) .. TREOp(Ord(OP_OPEN) + NSUBEXP - 1): // ###0.929
-      Result := Format('OPEN[%d]', [Ord(op) - Ord(OP_OPEN)]);
-    Succ(OP_CLOSE) .. TREOp(Ord(OP_CLOSE) + NSUBEXP - 1): // ###0.929
-      Result := Format('CLOSE[%d]', [Ord(op) - Ord(OP_CLOSE)]);
+    OP_BSUBEXP_CI:
+      Result := 'BSUBEXP_CI';
+    OP_OPEN:
+      Result := 'OPEN';
+    OP_CLOSE:
+      Result := 'CLOSE';
+    OP_OPEN_ATOMIC:
+      Result := 'OPEN_ATOMIC';
+    OP_CLOSE_ATOMIC:
+      Result := 'CLOSE_ATOMIC';
+    OP_LOOKAHEAD:
+      Result := 'LOOKAHEAD';
+    OP_LOOKAHEAD_NEG:
+      Result := 'LOOKAHEAD_NEG';
+    OP_LOOKBEHIND:
+      Result := 'LOOKBEHIND';
+    OP_LOOKBEHIND_NEG:
+      Result := 'LOOKBEHIND_NEG';
+    OP_LOOKAHEAD_END:
+      Result := 'LOOKAHEAD_END';
+    OP_LOOKBEHIND_END:
+      Result := 'LOOKBEHIND_END';
+    OP_LOOKAROUND_OPTIONAL:
+      Result := 'OP_LOOKAROUND_OPTIONAL';
     OP_STAR:
       Result := 'STAR';
     OP_PLUS:
@@ -5148,63 +7753,149 @@ begin
       Result := 'BRACES';
     {$IFDEF ComplexBraces}
     OP_LOOPENTRY:
-      Result := 'LOOPENTRY'; // ###0.925
+      Result := 'LOOPENTRY';
     OP_LOOP:
-      Result := 'LOOP'; // ###0.925
-    OP_LOOPNG:
-      Result := 'LOOPNG'; // ###0.940
+      Result := 'LOOP';
+    OP_LOOP_NG:
+      Result := 'LOOP_NG';
+    OP_LOOP_POSS:
+      Result := 'LOOP_POSS';
     {$ENDIF}
-    OP_STARNG:
-      Result := 'STARNG'; // ###0.940
-    OP_PLUSNG:
-      Result := 'PLUSNG'; // ###0.940
-    OP_BRACESNG:
-      Result := 'BRACESNG'; // ###0.940
+    OP_STAR_NG:
+      Result := 'STAR_NG';
+    OP_PLUS_NG:
+      Result := 'PLUS_NG';
+    OP_BRACES_NG:
+      Result := 'BRACES_NG';
+    OP_STAR_POSS:
+      Result := 'STAR_POSS';
+    OP_PLUS_POSS:
+      Result := 'PLUS_POSS';
+    OP_BRACES_POSS:
+      Result := 'BRACES_POSS';
+    OP_ANYCATEGORY:
+      Result := 'ANYCATEGORY';
+    OP_NOTCATEGORY:
+      Result := 'NOTCATEGORY';
+    OP_RECUR:
+      Result := 'RECURSION';
+    OP_SUBCALL:
+      Result := 'SUBCALL';
+    OP_ANYLINEBREAK:
+      Result := 'ANYLINEBREAK';
+    OP_RESET_MATCHPOS:
+      Result := 'RESET_MATCHPOS';
   else
     Error(reeDumpCorruptedOpcode);
-  end; { of case op }
-  Result := ':' + Result;
+  end;
 end; { of function TRegExpr.DumpOp
   -------------------------------------------------------------- }
 
-function TRegExpr.Dump: RegExprString;
+function TRegExpr.IsCompiled: Boolean;
+begin
+  Result := programm <> nil;
+end;
+
+function PrintableChar(AChar: REChar): RegExprString; {$IFDEF InlineFuncs}inline;{$ENDIF}
+begin
+  if AChar < ' ' then
+    Result := '#' + IntToStr(Ord(AChar))
+  else
+    Result := AChar;
+end;
+
+function TRegExpr.DumpCheckerIndex(N: Byte): RegExprString;
+begin
+  Result := '?';
+  if N = CheckerIndex_Word       then Result := '\w' else
+  if N = CheckerIndex_NotWord    then Result := '\W' else
+  if N = CheckerIndex_Digit      then Result := '\d' else
+  if N = CheckerIndex_NotDigit   then Result := '\D' else
+  if N = CheckerIndex_Space      then Result := '\s' else
+  if N = CheckerIndex_NotSpace   then Result := '\S' else
+  if N = CheckerIndex_HorzSep    then Result := '\h' else
+  if N = CheckerIndex_NotHorzSep then Result := '\H' else
+  if N = CheckerIndex_VertSep    then Result := '\v' else
+  if N = CheckerIndex_NotVertSep then Result := '\V' else
+  if N = CheckerIndex_LowerAZ    then Result := 'az' else
+  if N = CheckerIndex_UpperAZ    then Result := 'AZ' else
+  if N = CheckerIndex_AnyLineBreak then Result := '\R'
+  ;
+end;
+
+function TRegExpr.DumpCategoryChars(ch, ch2: REChar; Positive: Boolean): RegExprString;
+const
+  S: array[Boolean] of RegExprString = ('P', 'p');
+begin
+  Result := '\' + S[Positive] + '{' + ch;
+  if ch2 <> #0 then
+    Result := Result + ch2;
+  Result := Result + '} ';
+end;
+
+function TRegExpr.Dump(Indent: Integer): RegExprString;
 // dump a regexp in vaguely comprehensible form
 var
   s: PRegExprChar;
   op: TREOp; // Arbitrary non-END op.
-  next: PRegExprChar;
-  i, NLen: integer;
+  next, BranchEnd: PRegExprChar;
+  BranchEndStack: Array of PRegExprChar;
+  i, NLen, CurIndent: Integer;
   Diff: PtrInt;
-  Ch: AnsiChar;
-
-  function PrintableChar(AChar: REChar): string; {$IFDEF InlineFuncs}inline;{$ENDIF}
-  begin
-    if AChar < ' ' then
-      Result := '#' + IntToStr(Ord(AChar))
-    else
-      Result := AChar;
-  end;
-
+  iByte: Byte;
+  ch, ch2: REChar;
 begin
+  Result := '';
   if not IsProgrammOk then
     Exit;
 
+  CurIndent := 0;
   op := OP_EXACTLY;
-  Result := '';
-  s := programm + REOpSz;
+  s := regCodeWork;
+  BranchEnd := nil;
   while op <> OP_EEND do
   begin // While that wasn't END last time...
     op := s^;
-    Result := Result + Format('%2d%s', [s - programm, DumpOp(s^)]);
+    next := regNext(s);
+
+    if ((op =OP_CLOSE) or (op = OP_CLOSE_ATOMIC) or (op = OP_LOOP) or (op = OP_LOOP_NG) or (op = OP_LOOP_POSS) or
+        (op = OP_LOOKAHEAD_END) or (op = OP_LOOKBEHIND_END)
+       ) and
+       (CurIndent > 0)
+    then
+      dec(CurIndent, Indent);
+    if s = BranchEnd then begin
+      dec(CurIndent, Indent);
+      BranchEnd := nil;
+      if Length(BranchEndStack) > 0 then begin
+        BranchEnd := BranchEndStack[Length(BranchEndStack)-1];
+        SetLength(BranchEndStack, Length(BranchEndStack)-1);
+      end;
+    end;
+
+    Result := Result + Format('%3d:%s %s', [s - programm, StringOfChar(' ', CurIndent), DumpOp(s^)]);
+
+    if (op = OP_OPEN) or (op = OP_OPEN_ATOMIC) or (op = OP_LOOPENTRY) or
+       (op = OP_LOOKAHEAD) or (op = OP_LOOKAHEAD_NEG) or (op = OP_LOOKBEHIND) or (op = OP_LOOKBEHIND_NEG)
+    then
+      inc(CurIndent, Indent);
+    if (op = OP_BRANCH) or (op = OP_GBRANCH) or (op = OP_GBRANCH_EX) or (op = OP_GBRANCH_EX_CI) then begin
+      inc(CurIndent, Indent);
+      if BranchEnd <> nil then begin
+        SetLength(BranchEndStack, Length(BranchEndStack)+1);
+        BranchEndStack[Length(BranchEndStack)-1] := BranchEnd;
+      end;
+      BranchEnd := next;
+    end;
+
     // Where, what.
-    next := regnext(s);
     if next = nil // Next ptr.
     then
       Result := Result + ' (0)'
     else
     begin
       if next > s
-      // ###0.948 PWideChar subtraction workaround (see comments in Tail method for details)
+      // PWideChar subtraction workaround (see comments in Tail method for details)
       then
         Diff := next - s
       else
@@ -5212,7 +7903,7 @@ begin
       Result := Result + Format(' (%d) ', [(s - programm) + Diff]);
     end;
     Inc(s, REOpSz + RENextOffSz);
-    if (op = OP_ANYOF) or (op = OP_ANYOFCI) or (op = OP_ANYBUT) or (op = OP_ANYBUTCI) then
+    if (op = OP_ANYOF) or (op = OP_ANYOF_CI) or (op = OP_ANYBUT) or (op = OP_ANYBUT_CI) then
     begin
       repeat
         case s^ of
@@ -5234,13 +7925,13 @@ begin
           OpKind_MetaClass:
             begin
               Inc(s);
-              Result := Result + '\' + PrintableChar(s^) + ' ';
+              Result := Result + DumpCheckerIndex(Byte(s^)) + ' ';
               Inc(s);
             end;
           OpKind_Char:
             begin
               Inc(s);
-              NLen := PLongInt(s)^;
+              NLen := unaligned(PLongInt(s)^);
               Inc(s, RENumberSz);
               Result := Result + 'Ch(';
               for i := 1 to NLen do
@@ -5250,15 +7941,33 @@ begin
               end;
               Result := Result + ') ';
             end;
+          OpKind_CategoryYes:
+            begin
+              Inc(s);
+              ch := s^;
+              Inc(s);
+              ch2 := s^;
+              Result := Result + DumpCategoryChars(ch, ch2, True);
+              Inc(s);
+            end;
+          OpKind_CategoryNo:
+            begin
+              Inc(s);
+              ch := s^;
+              Inc(s);
+              ch2 := s^;
+              Result := Result + DumpCategoryChars(ch, ch2, False);
+              Inc(s);
+            end;
           else
             Error(reeDumpCorruptedOpcode);
         end;
       until false;
     end;
-    if (op = OP_EXACTLY) or (op = OP_EXACTLYCI) then
+    if (op = OP_EXACTLY) or (op = OP_EXACTLY_CI) then
     begin
       // Literal string, where present.
-      NLen := PLongInt(s)^;
+      NLen := unaligned(PLongInt(s)^);
       Inc(s, RENumberSz);
       for i := 1 to NLen do
       begin
@@ -5266,39 +7975,92 @@ begin
         Inc(s);
       end;
     end;
-    if (op = OP_BSUBEXP) or (op = OP_BSUBEXPCI) then
+    if (op = OP_BSUBEXP) or (op = OP_BSUBEXP_CI) then
     begin
-      Result := Result + ' \' + IntToStr(Ord(s^));
-      Inc(s);
+      Result := Result + ' \' + IntToStr(PReGroupIndex(s)^);
+      Inc(s, ReGroupIndexSz);
     end;
-    if (op = OP_BRACES) or (op = OP_BRACESNG) then
-    begin // ###0.941
+    if (op = OP_SUBCALL) then
+    begin
+      Result := Result + ' (?' + IntToStr(PReGroupIndex(s)^) + ') @'  + IntToStr(GrpOpCodes[unaligned(PReGroupIndex(s)^)]-programm);
+      Inc(s, ReGroupIndexSz);
+    end;
+    if (op = OP_OPEN) or (op = OP_OPEN_ATOMIC) or (op = OP_CLOSE) or (op = OP_CLOSE_ATOMIC) then
+    begin
+      Result := Result + ' [' + IntToStr(PReGroupIndex(s)^) + ']';
+      Inc(s, ReGroupIndexSz);
+    end;
+    if (op = OP_BRACES) or (op = OP_BRACES_NG) or (op = OP_BRACES_POSS) then
+    begin
       // show min/max argument of braces operator
-      Result := Result + Format('{%d,%d}', [PREBracesArg(AlignToInt(s))^,
-        PREBracesArg(AlignToInt(s + REBracesArgSz))^]);
+      Result := Result + Format('{%d,%d}', [unaligned(PREBracesArg(AlignToInt(s))^),
+        unaligned(PREBracesArg(AlignToInt(s + REBracesArgSz))^)]);
       Inc(s, REBracesArgSz * 2);
     end;
     {$IFDEF ComplexBraces}
-    if (op = OP_LOOP) or (op = OP_LOOPNG) then
-    begin // ###0.940
+    if (op = OP_LOOP) or (op = OP_LOOP_NG) or (op = OP_LOOP_POSS) then
+    begin
       Result := Result + Format(' -> (%d) {%d,%d}',
         [(s - programm - (REOpSz + RENextOffSz)) +
-        PRENextOff(AlignToPtr(s + 2 * REBracesArgSz))^,
-        PREBracesArg(AlignToInt(s))^,
-        PREBracesArg(AlignToInt(s + REBracesArgSz))^]);
+        unaligned(PRENextOff(AlignToPtr(s + 2 * REBracesArgSz))^),
+        unaligned(PREBracesArg(AlignToInt(s))^),
+        unaligned(PREBracesArg(AlignToInt(s + REBracesArgSz))^)]);
       Inc(s, 2 * REBracesArgSz + RENextOffSz);
     end;
     {$ENDIF}
+    if (op = OP_ANYCATEGORY) or (op = OP_NOTCATEGORY) then
+    begin
+      ch := unaligned(s^);
+      Inc(s);
+      ch2 := unaligned(s^);
+      Inc(s);
+      if ch2<>#0 then
+        Result := Result + '{' + ch + ch2 + '}'
+      else
+        Result := Result + '{' + ch + '}';
+    end;
+    if (op = OP_LOOKBEHIND) or (op = OP_LOOKBEHIND_NEG) then
+    begin
+      if unaligned(PReOpLookBehindOptions(s)^).IsGreedy = OPT_LOOKBEHIND_FIXED then
+        Result := Result + ' (fixed)'
+      else
+      if unaligned(PReOpLookBehindOptions(s)^).IsGreedy = OPT_LOOKBEHIND_NON_GREEDY then
+        Result := Result + ' (not greedy)'
+      else
+        Result := Result + ' (greedy)';
+        Result := Result
+               + ' Len: ' + IntToStr(unaligned(PReOpLookBehindOptions(s)^).MatchLenMin)
+               + '..' + IntToStr(unaligned(PReOpLookBehindOptions(s)^).MatchLenMax);
+      Inc(s, ReOpLookBehindOptionsSz);
+    end
+    else
+    if (op = OP_BRANCH) or (op = OP_GBRANCH) then
+    begin
+      Inc(s, REBranchArgSz);
+    end
+    else
+    if (op = OP_GBRANCH_EX) or (op = OP_GBRANCH_EX_CI) then
+    begin
+      Result := Result + ' ' + unaligned(s^);
+      if (op = OP_GBRANCH_EX_CI) then
+        Result := Result + unaligned((s+1)^);
+      Inc(s, REBranchArgSz);
+    end;
     Result := Result + #$d#$a;
   end; { of while }
 
   // Header fields of interest.
-  if reganchored <> #0 then
-    Result := Result + 'Anchored; ';
-  if regmustString <> '' then
-    Result := Result + 'Must have: "' + regmustString + '"; ';
+  case regAnchored of
+    raBOL:      Result := Result + 'Anchored(BOL); ';
+    raEOL:      Result := Result + 'Anchored(EOL); ';
+    raContinue: Result := Result + 'Anchored(\G); ';
+    raOnlyOnce: Result := Result + 'Anchored(start); ';
+  end;
 
-  {$IFDEF UseFirstCharSet} // ###0.929
+  if regMustString <> '' then
+    Result := Result + 'Must have: "' + regMustString + '"; ';
+
+  {$IFDEF UseFirstCharSet}
   Result := Result + #$d#$a'First charset: ';
   if FirstCharSet = [] then
     Result := Result + '<empty set>'
@@ -5306,19 +8068,374 @@ begin
   if FirstCharSet = RegExprAllSet then
     Result := Result + '<all chars>'
   else
-  for Ch := #0 to #255 do
-    if byte(Ch) in FirstCharSet then
-    begin
-      if Ch < ' ' then
-        Result := Result + PrintableChar(Ch) // ###0.948
-      else
-        Result := Result + Ch;
-    end;
+  for iByte := 0 to 255 do
+    if iByte in FirstCharSet then
+      Result := Result + PrintableChar(REChar(iByte));
   {$ENDIF}
   Result := Result + #$d#$a;
 end; { of function TRegExpr.Dump
   -------------------------------------------------------------- }
 {$ENDIF}
+
+
+function TRegExpr.IsFixedLength(var op: TREOp; var ALen: Integer): Boolean;
+var
+  s: PRegExprChar;
+  ADummyMaxLen: integer;
+begin
+  Result := False;
+  if not IsCompiled then Exit;
+  s := regCodeWork;
+  Result := IsPartFixedLength(s, op, ALen, ADummyMaxLen, OP_EEND, nil, []);
+end;
+
+function TRegExpr.IsFixedLengthEx(var op: TREOp; var AMinLen, AMaxLen: integer
+  ): boolean;
+var
+  s: PRegExprChar;
+begin
+  Result := False;
+  if not IsCompiled then Exit;
+  s := regCodeWork;
+  Result := IsPartFixedLength(s, op, AMinLen, AMaxLen, OP_EEND, nil, []);
+end;
+
+function TRegExpr.IsPartFixedLength(var prog: PRegExprChar; var op: TREOp;
+  var AMinLen, AMaxLen: integer; StopAt: TREOp; StopMaxProg: PRegExprChar;
+  Flags: TRegExprFindFixedLengthFlags): boolean;
+
+  function MultiplyLen(AVal, AFactor: Integer): Integer;
+  begin
+    if AFactor > High(AVal) div AVal then
+      Result := high(AVal)
+    else
+      Result := AVal * AFactor;
+  end;
+
+  procedure IncMaxLen(var AVal: Integer; AInc: Integer);
+  begin
+    if AInc > High(AVal) - AVal then
+      AVal := high(AVal)
+    else
+      AVal := AVal + AInc;
+  end;
+
+
+var
+  s, next: PRegExprChar;
+  N, N2, FndMaxLen, ASubLen, ABranchLen, ABranchMaxLen, ASubMaxLen: integer;
+  NotFixedLen, r, NextIsNil: Boolean;
+  FirstVarLenOp: TREOp;
+begin
+  Result := False;
+  NotFixedLen := False;
+  AMinLen := 0;
+  AMaxLen := High(AMaxLen);
+  FndMaxLen := 0;
+  next := prog;
+  s := prog;
+
+  repeat
+    NextIsNil := next = nil;
+    next := regNext(s);
+    prog := s;
+    op := s^;
+    if not NotFixedLen then
+      FirstVarLenOp := op;
+
+    if (op = StopAt) or
+       ((StopMaxProg <> nil) and (s >= StopMaxProg)) or
+       (NextIsNil and (flfReturnAtNextNil in Flags))
+    then begin
+      AMaxLen := FndMaxLen;
+      op := FirstVarLenOp;
+      if not NotFixedLen then
+        Result := True;
+      Exit;
+    end;
+
+    Inc(s, REOpSz + RENextOffSz);
+
+    case op of
+      OP_EEND:
+        begin
+          AMaxLen := FndMaxLen;
+          op := FirstVarLenOp;
+          if not NotFixedLen then
+            Result := True;
+          Exit;
+        end;
+
+      OP_BRANCH, OP_GBRANCH, OP_GBRANCH_EX, OP_GBRANCH_EX_CI:
+        begin
+          s := s + REBranchArgSz;
+          if not IsPartFixedLength(s, op, ABranchLen, ABranchMaxLen, OP_EEND, next, []) then
+          begin
+            if not NotFixedLen then
+              FirstVarLenOp := op;
+            NotFixedLen := True;
+            if (ABranchMaxLen = high(ABranchMaxLen)) and not(flfForceToStopAt in Flags) then
+              exit;
+          end;
+          s := next;
+          repeat
+            next := regNext(s);
+            s := s + REBranchArgSz;
+            Inc(s, REOpSz + RENextOffSz);
+            if not IsPartFixedLength(s, op, ASubLen, ASubMaxLen, OP_EEND, next, []) then
+            begin
+              if not NotFixedLen then
+                FirstVarLenOp := op;
+              NotFixedLen := True;
+              if (ABranchMaxLen = high(ABranchMaxLen)) and not(flfForceToStopAt in Flags) then
+                exit;
+            end;
+            s := next;
+            if (ASubLen <> ABranchLen) then
+              NotFixedLen := True;
+            if ASubLen < ABranchLen then
+              ABranchLen := ASubLen;
+            if ASubMaxLen > ABranchMaxLen then
+              ABranchMaxLen := ASubMaxLen;
+          until (next^ <> OP_BRANCH) and (next^ <> OP_GBRANCH) and
+                (next^ <> OP_GBRANCH_EX) and (next^ <> OP_GBRANCH_EX_CI);
+          AMinLen := AMinLen + ABranchLen;
+          IncMaxLen(FndMaxLen, ABranchMaxLen);
+        end;
+
+      OP_OPEN:
+        begin
+          Inc(s, ReGroupIndexSz);
+          if not IsPartFixedLength(s, op, ASubLen, ASubMaxLen, OP_CLOSE, nil, [flfForceToStopAt]) then
+          begin
+            if not NotFixedLen then
+              FirstVarLenOp := op;
+            NotFixedLen := True;
+            if (ABranchMaxLen = high(ABranchMaxLen)) and not(flfForceToStopAt in Flags) then
+              exit;
+          end;
+          assert(s^=OP_CLOSE);
+          AMinLen := AMinLen + ASubLen;
+          IncMaxLen(FndMaxLen, ASubMaxLen);
+          Inc(s, REOpSz + RENextOffSz + ReGroupIndexSz); // consume the OP_CLOSE
+          continue;
+        end;
+
+      OP_OPEN_ATOMIC:
+        begin
+          Inc(s, ReGroupIndexSz);
+          if not IsPartFixedLength(s, op, ASubLen, ASubMaxLen, OP_CLOSE_ATOMIC, nil, [flfForceToStopAt]) then
+          begin
+            if not NotFixedLen then
+              FirstVarLenOp := op;
+            NotFixedLen := True;
+            if (ABranchMaxLen = high(ABranchMaxLen)) and not(flfForceToStopAt in Flags) then
+              exit;
+          end;
+          assert(s^=OP_CLOSE_ATOMIC);
+          AMinLen := AMinLen + ASubLen;
+          IncMaxLen(FndMaxLen, ASubMaxLen);
+          Inc(s, REOpSz + RENextOffSz + ReGroupIndexSz); // consume the OP_CLOSE_ATOMIC;
+          continue;
+        end;
+
+      OP_CLOSE, OP_CLOSE_ATOMIC:
+        begin
+          Inc(s, ReGroupIndexSz);
+          continue;
+        end;
+
+      OP_LOOKAHEAD, OP_LOOKAHEAD_NEG:
+        begin
+          r := IsPartFixedLength(s, op, ASubLen, ASubMaxLen, OP_LOOKAHEAD_END, next, [flfSkipLookAround, flfForceToStopAt]);
+          s := next;
+          Inc(s, REOpSz + RENextOffSz); // skip the OP_LOOKAHEAD_END
+          if not (flfSkipLookAround in Flags) then
+          begin
+            //if not r then
+              NotFixedLen := True;
+          end;
+        end;
+
+      OP_LOOKBEHIND, OP_LOOKBEHIND_NEG:
+        begin
+          Inc(s, ReOpLookBehindOptionsSz);
+          r := IsPartFixedLength(s, op, ASubLen, ASubMaxLen, OP_LOOKBEHIND_END, next, [flfSkipLookAround, flfForceToStopAt]);
+          s := next;
+          Inc(s, REOpSz + RENextOffSz); // skip the OP_LOOKBEHIND_END
+          if not (flfSkipLookAround in Flags) then
+            //if flfForceToStopAt in Flags then
+              NotFixedLen := True
+            //else
+            //  Exit;
+        end;
+
+      OP_LOOKAHEAD_END, OP_LOOKBEHIND_END:
+        if flfSkipLookAround in Flags then
+        begin
+          continue;
+        end;
+
+      OP_LOOKAROUND_OPTIONAL:
+        continue;
+
+      OP_NOTHING,
+      OP_COMMENT,
+      OP_BOUND,
+      OP_NOTBOUND,
+      OP_BOL,
+      OP_BOL_ML,
+      OP_EOL,
+      OP_EOL2,
+      OP_EOL_ML,
+      OP_CONTINUE_POS:
+        Continue;
+
+      OP_ANY,
+      OP_ANY_ML,
+      OP_ANYDIGIT,
+      OP_NOTDIGIT,
+      OP_ANYLETTER,
+      OP_NOTLETTER,
+      OP_ANYSPACE,
+      OP_NOTSPACE,
+      OP_ANYHORZSEP,
+      OP_NOTHORZSEP,
+      OP_ANYVERTSEP,
+      OP_NOTVERTSEP:
+        begin
+          Inc(AMinLen);
+          IncMaxLen(FndMaxLen, 1);
+          Continue;
+        end;
+
+      OP_ANYOF,
+      OP_ANYOF_CI,
+      OP_ANYBUT,
+      OP_ANYBUT_CI:
+        begin
+          Inc(AMinLen);
+          IncMaxLen(FndMaxLen, 1);
+          repeat
+            case s^ of
+              OpKind_End:
+                begin
+                  Inc(s);
+                  Break;
+                end;
+              OpKind_Range:
+                begin
+                  Inc(s);
+                  Inc(s);
+                  Inc(s);
+                end;
+              OpKind_MetaClass:
+                begin
+                  Inc(s);
+                  Inc(s);
+                end;
+              OpKind_Char:
+                begin
+                  Inc(s);
+                  Inc(s, RENumberSz + PLongInt(s)^);
+                end;
+              OpKind_CategoryYes,
+              OpKind_CategoryNo:
+                begin
+                  Inc(s);
+                  Inc(s);
+                  Inc(s);
+                end;
+            end;
+          until False;
+        end;
+
+      OP_EXACTLY,
+      OP_EXACTLY_CI:
+        begin
+          N := unaligned(PLongInt(s)^);
+          Inc(AMinLen, N);
+          IncMaxLen(FndMaxLen, N);
+          Inc(s, RENumberSz + N);
+          Continue;
+        end;
+
+      OP_ANYCATEGORY,
+      OP_NOTCATEGORY:
+        begin
+          Inc(AMinLen);
+          IncMaxLen(FndMaxLen, 1);
+          Inc(s, 2);
+          Continue;
+        end;
+
+      OP_BRACES,
+      OP_BRACES_NG,
+      OP_BRACES_POSS:
+        begin
+          // allow only d{n,n}
+          N := unaligned(PREBracesArg(AlignToInt(s))^);
+          N2 := unaligned(PREBracesArg(AlignToInt(s + REBracesArgSz))^);
+          Inc(s, REBracesArgSz * 2);
+          r := IsPartFixedLength(s, op, ASubLen, ASubMaxLen, OP_EEND, next, [flfSkipLookAround, flfReturnAtNextNil, flfForceToStopAt]);
+          if not r then
+          begin
+            if not NotFixedLen then
+              FirstVarLenOp := op;
+            if (ABranchMaxLen = high(ABranchMaxLen)) and not(flfForceToStopAt in Flags) then
+              exit;
+          end;
+
+          Inc(AMinLen, MultiplyLen(ASubLen, N));
+          IncMaxLen(FndMaxLen, MultiplyLen(ASubMaxLen, N2));
+          if (not r) or (N <> N2) then
+            NotFixedLen := True;
+          s := next;
+        end;
+
+      OP_BSUBEXP, OP_BSUBEXP_CI, OP_SUBCALL:
+        begin
+          s := next;
+          NotFixedLen := True; // group may be in look-around. Could be anything
+          FndMaxLen := high(FndMaxLen);
+        end;
+
+    else
+      begin
+        s := next;
+        FndMaxLen := high(FndMaxLen);
+        if flfForceToStopAt in Flags then
+          NotFixedLen := True
+        else
+          Exit;
+      end;
+    end;
+  until False;
+end;
+
+procedure TRegExpr.SetInputSubString(const AInputString: RegExprString;
+  AInputStartPos, AInputLen: Integer);
+begin
+  ClearMatches;
+
+  if AInputStartPos < 1 then
+    AInputStartPos := 1
+  else
+  if AInputStartPos > Length(AInputString) then
+    AInputStartPos := Length(AInputString) + 1;
+  if AInputLen < 0 then
+    AInputLen := 0
+  else
+  if AInputLen > Length(AInputString) + 1 - AInputStartPos then
+    AInputLen := Length(AInputString) + 1 - AInputStartPos;
+
+  fInputString := AInputString;
+  //UniqueString(fInputString);
+
+  fInputStart := PRegExprChar(fInputString) + AInputStartPos - 1;
+  fInputEnd := fInputStart + AInputLen;
+  fInputContinue := fInputStart;
+end;
 
 {$IFDEF reRealExceptionAddr}
 {$OPTIMIZATION ON}
@@ -5327,46 +8444,80 @@ end; { of function TRegExpr.Dump
 // way to restore compiler optimization flag ...
 {$ENDIF}
 
-procedure TRegExpr.Error(AErrorID: integer);
+procedure TRegExpr.Error(AErrorID: Integer);
+  {$IFDEF windows}
   {$IFDEF reRealExceptionAddr}
-  function ReturnAddr: Pointer; // ###0.938
+  function ReturnAddr: Pointer;
   asm
     mov  eax,[ebp+4]
   end;
   {$ENDIF}
+  {$ENDIF}
 var
   e: ERegExpr;
+  Msg: string;
 begin
   fLastError := AErrorID; // dummy stub - useless because will raise exception
-  if AErrorID < 1000 // compilation error ?
-  then
-    e := ERegExpr.Create(ErrorMsg(AErrorID) // yes - show error pos
-      + ' (pos ' + IntToStr(CompilerErrorPos) + ')')
-  else
-    e := ERegExpr.Create(ErrorMsg(AErrorID));
+  Msg := ErrorMsg(AErrorID);
+  // compilation error ?
+  if AErrorID < reeFirstRuntimeCode then
+    Msg := Msg + ' (pos ' + IntToStr(CompilerErrorPos) + ')';
+  e := ERegExpr.Create(Msg);
   e.ErrorCode := AErrorID;
   e.CompilerErrorPos := CompilerErrorPos;
   raise e
+    {$IFDEF windows}
     {$IFDEF reRealExceptionAddr}
-    at ReturnAddr; // ###0.938
+    at ReturnAddr
     {$ENDIF}
+    {$ENDIF};
 end; { of procedure TRegExpr.Error
   -------------------------------------------------------------- }
 
-(*
-  PCode persistence:
-  FirstCharSet
-  programm, regsize
-  reganchored // -> programm
-  regmust, regmustlen // -> programm
-  fExprIsCompiled
-*)
+{$IFDEF Compat} // APIs needed only for users of old FPC 3.0
+function TRegExpr.ExecPos(AOffset: Integer; ATryOnce: Boolean): Boolean; overload;
+begin
+  if ATryOnce then
+    Result := ExecPrim(AOffset, False, False, AOffset + 1)
+  else
+    Result := ExecPrim(AOffset, False, False, 0);
+end;
 
-// be carefull - placed here code will be always compiled with
-// compiler optimization flag
+function TRegExpr.OldInvertCase(const Ch: REChar): REChar;
+begin
+  Result := _UpperCase(Ch);
+  if Result = Ch then
+    Result := _LowerCase(Ch);
+end;
 
-initialization
+class function TRegExpr.InvertCaseFunction(const Ch: REChar): REChar;
+begin
+  Result := _UpperCase(Ch);
+  if Result = Ch then
+    Result := _LowerCase(Ch);
+end;
 
-  RegExprInvertCaseFunction := TRegExpr.InvertCaseFunction;
+function TRegExpr.GetLinePairedSeparator: RegExprString;
+begin
+  // not supported anymore
+  Result := '';
+end;
+
+procedure TRegExpr.SetLinePairedSeparator(const AValue: RegExprString);
+begin
+  // not supported anymore
+end;
+
+procedure TRegExpr.SetUseOsLineEndOnReplace(AValue: Boolean);
+begin
+  if fUseOsLineEndOnReplace = AValue then
+    Exit;
+  fUseOsLineEndOnReplace := AValue;
+  if fUseOsLineEndOnReplace then
+    fReplaceLineEnd := sLineBreak
+  else
+    fReplaceLineEnd := #10;
+end;
+{$ENDIF}
 
 end.

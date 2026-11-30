@@ -20,8 +20,8 @@ begin
     P:=AddPackage('sqlite');
     P.ShortName:='sqlt';
     P.Directory:=ADirectory;
-    P.Version:='3.2.3';
-    P.OSes := SQLiteOSes+SQLite3OSes;
+    P.Version:='3.2.4';
+    P.OSes := AllUnixOSes+AllWindowsOSes+[ultibo]-[qnx,win16];
     if Defaults.CPU=jvm then
       P.OSes := P.OSes - [java,android];
 

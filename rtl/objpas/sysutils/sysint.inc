@@ -13,6 +13,57 @@
 
  **********************************************************************}
 
+class function TFormatSettings.Invariant : TFormatSettings; 
+
+const
+  DefShortMonthNames : TMonthNameArray = ('Jan','Feb','Mar','Apr','May','Jun', 
+                      'Jul','Aug','Sep','Oct','Nov','Dec');
+  DefLongMonthNames : TMonthNameArray = ('January','February','March','April','May','June',
+                     'July','August','September','October','November','December');
+  DefShortDayNames : TWeekNameArray = ('Sun','Mon','Tue','Wed','Thu','Fri','Sat');
+  DefLongDayNames : TWeekNameArray = ('Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday');
+                     
+begin
+  With Result do
+    begin
+    CurrencyFormat:=1;
+    NegCurrFormat:=5;
+    ThousandSeparator:=',';
+    DecimalSeparator:='.';
+    CurrencyDecimals:=2;
+    DateSeparator:='-';
+    TimeSeparator:=':';
+    ListSeparator:=',';
+    CurrencyString:='$';
+    ShortDateFormat:='d/m/y';
+    LongDateFormat:='dd" "mmmm" "yyyy';
+    TimeAMString:='AM';
+    TimePMString:='PM';
+    ShortTimeFormat:='hh:nn';
+    LongTimeFormat:='hh:nn:ss';
+    ShortMonthNames:=DefShortMonthNames;
+    LongMonthNames:=DefLongMonthNames;
+    ShortDayNames:=DefShortDayNames;
+    LongDayNames:=DefLongDayNames;
+    end;
+end;
+
+class function TFormatSettings.Create: TFormatSettings; inline;
+
+begin
+  Result:=DefaultFormatSettings;
+end;
+
+class function TFormatSettings.Create(const LocaleName: string): TFormatSettings;
+begin
+  // Catch
+  if LocaleName.StartsWith('en-US') then
+    Result:=TFormatSettings.Invariant
+  else if assigned(InitFormatSettingsHook) then
+    InitFormatSettingsHook(LocaleName,Result)
+  else
+    Raise ENotSupportedException.Create('No support for transforming locale name to format settings')
+end;
 
 procedure InitInternationalGeneric;
   begin
