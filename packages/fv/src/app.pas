@@ -1039,16 +1039,11 @@ BEGIN
    Inherited Init;                                            { Call ancestor }
    InitMsgBox;
    { init mouse and cursor }
-<<<<<<< HEAD
    {$IFDEF OS_ULTIBO}ConsoleVideo.{$ELSE}Video.{$ENDIF}SetCursorType(crHidden);
    {$IFDEF OS_ULTIBO}ConsoleMouse.{$ELSE}Mouse.{$ENDIF}SetMouseXY(1,1);
-=======
-   Video.SetCursorType(crHidden);
-   Mouse.SetMouseXY(1,1);
    {$ifdef OS_WINDOWS}
    SetConsoleMode(GetStdHandle(cardinal(Std_Input_Handle)),fvConsoleMode);
    {$endif OS_WINDOWS}
->>>>>>> upstream/release_3_2_4-branch
 END;
 
 {--TApplication-------------------------------------------------------------}
