@@ -1111,6 +1111,7 @@ var
   procedure SslCtxSetDefaultPasswdCbUserdata(ctx: PSSL_CTX; u: SslPtr);
 //  function SslCtxLoadVerifyLocations(ctx: PSSL_CTX; const CAfile: PChar; const CApath: PChar):cInt;
   function SslCtxLoadVerifyLocations(ctx: PSSL_CTX; const CAfile: String; const CApath: String):cInt;
+  function SslCtxSetDefaultVerifyPaths(ctx: PSSL_CTX):cInt;
   function SslNew(ctx: PSSL_CTX):PSSL;
   procedure SslFree(ssl: PSSL);
   function SslAccept(ssl: PSSL):cInt;
@@ -1130,6 +1131,7 @@ var
   function SSLGetServername(ssl: PSSL; _type: cInt = TLSEXT_NAMETYPE_host_name): string;
   procedure SslCtxCallbackCtrl(ssl: PSSL; _type: cInt; cb: PCallbackCb);
   function SslSetSslCtx(ssl: PSSL; ctx: PSSL_CTX): PSSL;
+  // 1 on success, 0 on failure, -1 when the library has no SSL_set1_host
   function SslSet1Host(ssl: PSSL; hostname: string): cInt;
 
 // libeay.dll
@@ -1142,6 +1144,10 @@ var
   function X509New: PX509;
   procedure X509Free(x: PX509);
   function X509NameOneline(a: PX509_NAME; var buf: String; size: cInt):String;
+  // 1 when the certificate matches name, 0 when not, negative on error or when unavailable
+  function X509CheckHost(x: PX509; const name: AnsiString; flags: cuInt): cInt;
+  // As X509CheckHost for an IP address; -2 when address is not an IP address
+  function X509CheckIpAsc(x: PX509; const address: AnsiString; flags: cuInt): cInt;
   function X509GetSubjectName(a: PX509):PX509_NAME;
   function X509GetIssuerName(a: PX509):PX509_NAME;
   function X509NameHash(x: PX509_NAME):cuLong;
@@ -1615,6 +1621,7 @@ type
   TSslCtxSetDefaultPasswdCb = procedure(ctx: PSSL_CTX; cb: SslPtr); cdecl;
   TSslCtxSetDefaultPasswdCbUserdata = procedure(ctx: PSSL_CTX; u: SslPtr); cdecl;
   TSslCtxLoadVerifyLocations = function(ctx: PSSL_CTX; const CAfile: PChar; const CApath: PChar):cInt; cdecl;
+  TSslCtxSetDefaultVerifyPaths = function(ctx: PSSL_CTX):cInt; cdecl;
   TSslNew = function(ctx: PSSL_CTX):PSSL; cdecl;
   TSslFree = procedure(ssl: PSSL); cdecl;
   TSslAccept = function(ssl: PSSL):cInt; cdecl;
@@ -1634,13 +1641,15 @@ type
   TSSLGetServername = function(ssl: PSSL; _type: cInt = TLSEXT_NAMETYPE_host_name): PChar; cdecl;
   TSSLCtxCallbackCtrl = procedure(ctx: PSSL_CTX; _type: cInt; cb: PCallbackCb); cdecl;
   TSSLSetSslCtx = function(ssl: PSSL; ctx: PSSL_CTX): PSSL; cdecl;
-  TSslSet1Host = function(ssl: PSSL; hostname: string): cInt; cdecl;
+  TSslSet1Host = function(ssl: PSSL; hostname: PAnsiChar): cInt; cdecl;
 
 // libeay.dll
   TERR_load_crypto_strings = procedure; cdecl;
   TX509New = function: PX509; cdecl;
   TX509Free = procedure(x: PX509); cdecl;
   TX509NameOneline = function(a: PX509_NAME; buf: PChar; size: cInt):PChar; cdecl;
+  TX509CheckHost = function(x: PX509; chk: PAnsiChar; chklen: csize_t; flags: cuInt; peername: PPAnsiChar): cInt; cdecl;
+  TX509CheckIpAsc = function(x: PX509; address: PAnsiChar; flags: cuInt): cInt; cdecl;
   TX509GetSubjectName = function(a: PX509):PX509_NAME; cdecl;
   TX509GetIssuerName = function(a: PX509):PX509_NAME; cdecl;
   TX509NameHash = function(x: PX509_NAME):cuLong; cdecl;
@@ -1862,6 +1871,7 @@ var
   _SslCtxSetDefaultPasswdCb: TSslCtxSetDefaultPasswdCb = nil;
   _SslCtxSetDefaultPasswdCbUserdata: TSslCtxSetDefaultPasswdCbUserdata = nil;
   _SslCtxLoadVerifyLocations: TSslCtxLoadVerifyLocations = nil;
+  _SslCtxSetDefaultVerifyPaths: TSslCtxSetDefaultVerifyPaths = nil;
   _SslNew: TSslNew = nil;
   _SslFree: TSslFree = nil;
   _SslAccept: TSslAccept = nil;
@@ -1893,6 +1903,8 @@ var
   _X509New: TX509New = nil;
   _X509Free: TX509Free = nil;
   _X509NameOneline: TX509NameOneline = nil;
+  _X509CheckHost: TX509CheckHost = nil;
+  _X509CheckIpAsc: TX509CheckIpAsc = nil;
   _X509GetSubjectName: TX509GetSubjectName = nil;
   _X509GetIssuerName: TX509GetIssuerName = nil;
   _X509NameHash: TX509NameHash = nil;
@@ -2471,6 +2483,14 @@ begin
     Result := 0;
 end;
 
+function SslCtxSetDefaultVerifyPaths(ctx: PSSL_CTX):cInt;
+begin
+  if InitSSLInterface and Assigned(_SslCtxSetDefaultVerifyPaths) then
+    Result := _SslCtxSetDefaultVerifyPaths(ctx)
+  else
+    Result := 0;
+end;
+
 function SslNew(ctx: PSSL_CTX):PSSL;
 begin
   if InitSSLInterface and Assigned(_SslNew) then
@@ -2632,9 +2652,9 @@ end;
 function SslSet1Host(ssl: PSSL; hostname: string): cInt;
 begin
   if InitSSLInterface and Assigned(_SslSet1Host) then
-    result := _SslSet1Host(ssl, hostname)
+    result := _SslSet1Host(ssl, PAnsiChar(AnsiString(hostname)))
   else
-    result := 0;
+    result := -1;
 end;
 
 // libeay.dll
@@ -2715,6 +2735,22 @@ begin
     Result := _X509NameOneline(a, PChar(buf),size)
   else
     Result := '';
+end;
+
+function X509CheckHost(x: PX509; const name: AnsiString; flags: cuInt): cInt;
+begin
+  if InitSSLInterface and Assigned(_X509CheckHost) then
+    Result := _X509CheckHost(x, PAnsiChar(name), Length(name), flags, nil)
+  else
+    Result := -1;
+end;
+
+function X509CheckIpAsc(x: PX509; const address: AnsiString; flags: cuInt): cInt;
+begin
+  if InitSSLInterface and Assigned(_X509CheckIpAsc) then
+    Result := _X509CheckIpAsc(x, PAnsiChar(address), flags)
+  else
+    Result := -1;
 end;
 
 function X509GetSubjectName(a: PX509):PX509_NAME;
@@ -5026,6 +5062,7 @@ begin
   _SslCtxSetDefaultPasswdCb := GetProcAddr(SSLLibHandle, 'SSL_CTX_set_default_passwd_cb');
   _SslCtxSetDefaultPasswdCbUserdata := GetProcAddr(SSLLibHandle, 'SSL_CTX_set_default_passwd_cb_userdata');
   _SslCtxLoadVerifyLocations := GetProcAddr(SSLLibHandle, 'SSL_CTX_load_verify_locations');
+  _SslCtxSetDefaultVerifyPaths := GetProcAddr(SSLLibHandle, 'SSL_CTX_set_default_verify_paths');
   _SslNew := GetProcAddr(SSLLibHandle, 'SSL_new');
   _SslFree := GetProcAddr(SSLLibHandle, 'SSL_free');
   _SslAccept := GetProcAddr(SSLLibHandle, 'SSL_accept');
@@ -5066,6 +5103,8 @@ begin
   _X509New := GetProcAddr(SSLUtilHandle, 'X509_new');
   _X509Free := GetProcAddr(SSLUtilHandle, 'X509_free');
   _X509NameOneline := GetProcAddr(SSLUtilHandle, 'X509_NAME_oneline');
+  _X509CheckHost := GetProcAddr(SSLUtilHandle, 'X509_check_host');
+  _X509CheckIpAsc := GetProcAddr(SSLUtilHandle, 'X509_check_ip_asc');
   _X509GetSubjectName := GetProcAddr(SSLUtilHandle, 'X509_get_subject_name');
   _X509GetIssuerName := GetProcAddr(SSLUtilHandle, 'X509_get_issuer_name');
   _X509NameHash := GetProcAddr(SSLUtilHandle, 'X509_NAME_hash');
@@ -5385,6 +5424,7 @@ begin
   _SslCtxSetDefaultPasswdCb := nil;
   _SslCtxSetDefaultPasswdCbUserdata := nil;
   _SslCtxLoadVerifyLocations := nil;
+  _SslCtxSetDefaultVerifyPaths := nil;
   _SslNew := nil;
   _SslFree := nil;
   _SslAccept := nil;
@@ -5405,6 +5445,8 @@ begin
   _SslCtxCallbackCtrl := nil;
   _SslSetSslCtx := nil;
   _SslSet1Host := nil;
+  _X509CheckHost := nil;
+  _X509CheckIpAsc := nil;
   _PKCS7_ISSUER_AND_SERIAL_new:=nil;
   _PKCS7_ISSUER_AND_SERIAL_free:=nil;
   _PKCS7_ISSUER_AND_SERIAL_digest:=nil;
