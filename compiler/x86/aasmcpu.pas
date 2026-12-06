@@ -499,6 +499,7 @@ interface
         IF_USERMSR,     { USER_MSR }
         IF_AVXVNNI,     { AVX-VNNI }
         IF_AMX,         { AMX-BF16, AMX-TILE, AMX-INT8, AMX-FP16, AMX-FP8, AMX-TF32, AMX-COMPLEX, AMX-MOVRS, AMX-TRANSPOSE, AMX-AVX512 }
+        IF_BMM,         { AMD BMM: bit matrix multiply and bit reversal (AVX512_BMM) }
 
         { mask for processor level }
         { please keep these in order and in sync with IF_PLEVEL }
@@ -972,6 +973,29 @@ implementation
 
 
     function MightHaveExtension(AsmOp : TAsmOp): Boolean;
+
+      { returns true if the instruction table entry is EVEX encoded }
+      function IsEVEXEncoded(insentry: pinsentry): boolean;
+        var
+          i: longint;
+        begin
+          result:=false;
+          for i:=0 to high(insentry^.code) do
+            case byte(insentry^.code[i]) of
+              { end of the code or literal bytes (the opcode) follow, the
+                prefix codes are located before them }
+              0..3,&10..&13,&23:
+                exit;
+              &350:
+                begin
+                  result:=true;
+                  exit;
+                end;
+              else
+                ;
+            end;
+        end;
+
       var
         i,j: LongInt;
         insentry: pinsentry;
@@ -983,6 +1007,12 @@ implementation
             insentry:=@instab[i];
             while insentry^.opcode=AsmOp do
               begin
+                { EVEX encoded instructions might be written with an operand
+                  extension even if they do not support it, parse it, so the
+                  instruction does not match and an error is given instead of
+                  ignoring the extension silently }
+                if IsEVEXEncoded(insentry) then
+                  exit;
                 for j:=0 to insentry^.ops-1 do
                   begin
                     if (insentry^.optypes[j] and OT_VECTOR_EXT)<>0 then
@@ -2391,7 +2421,8 @@ implementation
               begin
                 if (aInput.ref^.offset <> 0) and
                    ((aInput.ref^.offset mod tuplesize) = 0) and
-                   (abs(aInput.ref^.offset) div tuplesize <= 127) then
+                   (aInput.ref^.offset div tuplesize >= -128) and
+                   (aInput.ref^.offset div tuplesize <= 127) then
                 begin
                   aInput.ref^.offset := aInput.ref^.offset div tuplesize;
                   EVEXTupleState := etsIsTuple;
