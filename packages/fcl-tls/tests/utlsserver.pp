@@ -36,9 +36,11 @@ type
     procedure TestHandshakeChaChaPreferred;
     procedure TestHandshakeAES256;
     procedure TestHandshakeP256;
+    procedure TestHandshakeP384;
     procedure TestHandshakeRSA;
     procedure TestCertificateChain;
     procedure TestHelloRetryRequest;
+    procedure TestHelloRetryP384;
     procedure TestHelloRetryCompatibilityMode;
     procedure TestCompatibilityCCS;
     procedure TestALPN;
@@ -51,6 +53,7 @@ type
     procedure TestFragmentedClientHello;
     procedure TestKeyUpdateRequested;
     procedure TestKeyUpdateLimit;
+    procedure TestUpdateKeys;
     procedure TestEarlyDataSkipped;
     procedure TestCloseNotify;
     procedure TestPeerFatalAlert;
@@ -70,6 +73,8 @@ type
     procedure TestDuplicateExtension;
     procedure TestSmallOrderKeyShare;
     procedure TestInvalidP256KeyShare;
+    procedure TestInvalidP384KeyShare;
+    procedure TestP384KeyShareSize;
     procedure TestTruncatedClientHello;
     procedure TestRecordOverflow;
     procedure TestPlaintextRecordOverflow;
@@ -216,6 +221,20 @@ begin
 end;
 
 
+procedure TTestTLSServer.TestHandshakeP384;
+
+begin
+  FClient.Groups:=[TLSGroupSecp384r1];
+  FClient.KeyShareGroups:=[TLSGroupSecp384r1];
+  Connect;
+  AssertTrue('secp384r1',FServer.Group=tgSecp384r1);
+  AssertEquals('Client saw secp384r1',TLSGroupSecp384r1,FClient.SelectedGroup);
+  FClient.SendAppData(Pattern(100));
+  TLSExchange(FClient,FServer);
+  AssertEquals('Data with secp384r1 keys',100,FServer.ApplicationDataAvailable);
+end;
+
+
 procedure TTestTLSServer.TestHandshakeRSA;
 
 var
@@ -248,14 +267,29 @@ end;
 procedure TTestTLSServer.TestHelloRetryRequest;
 
 begin
-  FClient.Groups:=[$0018,TLSGroupSecp256r1];
-  FClient.KeyShareGroups:=[$0018];
+  FClient.Groups:=[$0019,TLSGroupSecp256r1];
+  FClient.KeyShareGroups:=[$0019];
   Connect;
   AssertTrue('HelloRetryRequest sent',FClient.HelloRetry);
   AssertTrue('secp256r1 requested',FServer.Group=tgSecp256r1);
   FClient.SendAppData(Pattern(10));
   TLSExchange(FClient,FServer);
   AssertEquals('Data after a retry',10,FServer.ApplicationDataAvailable);
+end;
+
+
+procedure TTestTLSServer.TestHelloRetryP384;
+
+begin
+  FClient.Groups:=[$0019,TLSGroupSecp384r1];
+  FClient.KeyShareGroups:=[$0019];
+  Connect;
+  AssertTrue('HelloRetryRequest sent',FClient.HelloRetry);
+  AssertTrue('secp384r1 requested',FServer.Group=tgSecp384r1);
+  AssertEquals('Client saw secp384r1',TLSGroupSecp384r1,FClient.SelectedGroup);
+  FClient.SendAppData(Pattern(10));
+  TLSExchange(FClient,FServer);
+  AssertEquals('Data after a retry to secp384r1',10,FServer.ApplicationDataAvailable);
 end;
 
 
@@ -266,8 +300,8 @@ var
 
 begin
   FClient.SessionID:=Pattern(32,$40);
-  FClient.Groups:=[$0018,TLSGroupX25519];
-  FClient.KeyShareGroups:=[$0018];
+  FClient.Groups:=[$0019,TLSGroupX25519];
+  FClient.KeyShareGroups:=[$0019];
   FClient.Start;
   FServer.Feed(FClient.TakeOutput);
   lOutput:=LowerCase(BytesToHexStr(FServer.TakeOutput));
@@ -450,6 +484,41 @@ begin
 end;
 
 
+procedure TTestTLSServer.TestUpdateKeys;
+
+begin
+  try
+    FServer.UpdateKeys;
+    Fail('UpdateKeys before the handshake raises ETLSError');
+  except
+    on E: ETLSError do ;
+  end;
+  Connect;
+  FServer.UpdateKeys;
+  FServer.WriteApplicationData(Pattern(25));
+  TLSExchange(FClient,FServer);
+  AssertEquals('KeyUpdate received',1,FClient.KeyUpdatesReceived);
+  AssertEquals('Data under the new server key',25,Length(FClient.TakeAppData));
+  FServer.UpdateKeys(True);
+  TLSExchange(FClient,FServer);
+  AssertEquals('Second KeyUpdate received',2,FClient.KeyUpdatesReceived);
+  FClient.SendAppData(Pattern(15));
+  TLSExchange(FClient,FServer);
+  AssertEquals('Data under the client key updated on request',15,FServer.ApplicationDataAvailable);
+  AssertEquals('No answer to the client KeyUpdate',2,FClient.KeyUpdatesReceived);
+  FServer.WriteApplicationData(Pattern(5));
+  TLSExchange(FClient,FServer);
+  AssertEquals('Server data after the exchange',5,Length(FClient.TakeAppData));
+  FServer.Close;
+  try
+    FServer.UpdateKeys;
+    Fail('UpdateKeys after Close raises ETLSError');
+  except
+    on E: ETLSError do ;
+  end;
+end;
+
+
 procedure TTestTLSServer.TestEarlyDataSkipped;
 
 begin
@@ -525,8 +594,8 @@ end;
 procedure TTestTLSServer.TestNoSharedGroup;
 
 begin
-  FClient.Groups:=[$0018];
-  FClient.KeyShareGroups:=[$0018];
+  FClient.Groups:=[$0019];
+  FClient.KeyShareGroups:=[$0019];
   FClient.Start;
   FServer.Feed(FClient.TakeOutput);
   ExpectAlert(TLSAlertHandshakeFailure,'No shared group');
@@ -547,8 +616,8 @@ end;
 procedure TTestTLSServer.TestHelloRetryChanged;
 
 begin
-  FClient.Groups:=[$0018,TLSGroupSecp256r1];
-  FClient.KeyShareGroups:=[$0018];
+  FClient.Groups:=[$0019,TLSGroupSecp256r1];
+  FClient.KeyShareGroups:=[$0019];
   FClient.Start;
   FServer.Feed(FClient.TakeOutput);
   FClient.ServerName:='changed.example';
@@ -562,8 +631,8 @@ end;
 procedure TTestTLSServer.TestHelloRetryReordered;
 
 begin
-  FClient.Groups:=[$0018,TLSGroupSecp256r1];
-  FClient.KeyShareGroups:=[$0018];
+  FClient.Groups:=[$0019,TLSGroupSecp256r1];
+  FClient.KeyShareGroups:=[$0019];
   FClient.ExtraExtensions:=Concat(Extension($5A5A,TBytes.Create(1)),Extension($6B6B,TBytes.Create(2)));
   FClient.Start;
   FServer.Feed(FClient.TakeOutput);
@@ -579,8 +648,8 @@ procedure TTestTLSServer.TestHelloRetryReorderedStrict;
 
 begin
   FConfig.StrictRetryOrder:=True;
-  FClient.Groups:=[$0018,TLSGroupSecp256r1];
-  FClient.KeyShareGroups:=[$0018];
+  FClient.Groups:=[$0019,TLSGroupSecp256r1];
+  FClient.KeyShareGroups:=[$0019];
   FClient.ExtraExtensions:=Concat(Extension($5A5A,TBytes.Create(1)),Extension($6B6B,TBytes.Create(2)));
   FClient.Start;
   FServer.Feed(FClient.TakeOutput);
@@ -688,6 +757,30 @@ begin
   FClient.Start;
   FServer.Feed(FClient.TakeOutput);
   ExpectAlert(TLSAlertIllegalParameter,'Point not on the curve');
+end;
+
+
+procedure TTestTLSServer.TestInvalidP384KeyShare;
+
+begin
+  FClient.Groups:=[TLSGroupSecp384r1];
+  FClient.KeyShareGroups:=[TLSGroupSecp384r1];
+  FClient.KeyShareOverride:=Concat([4],Pattern(96,1));
+  FClient.Start;
+  FServer.Feed(FClient.TakeOutput);
+  ExpectAlert(TLSAlertIllegalParameter,'P-384 point not on the curve');
+end;
+
+
+procedure TTestTLSServer.TestP384KeyShareSize;
+
+begin
+  FClient.Groups:=[TLSGroupSecp384r1];
+  FClient.KeyShareGroups:=[TLSGroupSecp384r1];
+  FClient.KeyShareOverride:=Concat([4],Pattern(64,1));
+  FClient.Start;
+  FServer.Feed(FClient.TakeOutput);
+  ExpectAlert(TLSAlertIllegalParameter,'P-256 sized share for secp384r1');
 end;
 
 

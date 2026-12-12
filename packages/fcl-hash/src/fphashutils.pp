@@ -34,10 +34,10 @@ uses
 Type
   EHashUtil = Class(Exception);
 
-Procedure BytesFromVar(out aBytes : TBytes; aLocation : Pointer; aSize : Integer);
-Function BytesFromVar(aLocation : Pointer; aSize : Integer) : TBytes;
+Procedure BytesFromVar(out aBytes : TBytes; aLocation : Pointer; aSize : SizeInt);
+Function BytesFromVar(aLocation : Pointer; aSize : SizeInt) : TBytes;
 // Copy at most aSize bytes of aBytes to aLocation; the rest of the aSize bytes at aLocation is set to zero.
-Procedure BytesToVar(const aBytes : TBytes; out aLocation; aSize : Integer);
+Procedure BytesToVar(const aBytes : TBytes; out aLocation; aSize : SizeInt);
 // Copy all bytes of aBytes to the memory at aLocation, which must have room for Length(aBytes) bytes.
 Procedure BytesToVar(const aBytes : TBytes; aLocation : Pointer);
 
@@ -49,47 +49,47 @@ Function HexStrToString(Const aHexStr :  String) : AnsiString; overload;
 
 Function BytesToHexStr(Const aSource : AnsiString) : Ansistring; overload;
 Procedure BytesToHexStr(out aHexStr : AnsiString;Const aSource : AnsiString); overload;
-Procedure BytesToHexStr(out aHexStr : AnsiString; aBytes : PByte; aSize : Integer); overload;
-Procedure BytesToHexStr(out aHexStr : AnsiString; aBytes : TBytes); overload;
-Function BytesToHexStr(aBytes : TBytes) : AnsiString; overload;
-Procedure BytesToHexStrAppend(aBytes : TBytes;var aHexStr : AnsiString);
+Procedure BytesToHexStr(out aHexStr : AnsiString; aBytes : PByte; aSize : SizeInt); overload;
+Procedure BytesToHexStr(out aHexStr : AnsiString; const aBytes : TBytes); overload;
+Function BytesToHexStr(const aBytes : TBytes) : AnsiString; overload;
+Procedure BytesToHexStrAppend(const aBytes : TBytes;var aHexStr : AnsiString);
 Function StringToHex(const s: ansistring): ansistring; overload;
 
-Procedure BytesEncodeBase64(Source: Tbytes; out Dest: AnsiString; const IsURL, MultiLines, Padding: Boolean);
-Function BytesEncodeBase64(Source: Tbytes; const IsURL, MultiLines, Padding: Boolean) : AnsiString;
+Procedure BytesEncodeBase64(const Source: Tbytes; out Dest: AnsiString; const IsURL, MultiLines, Padding: Boolean);
+Function BytesEncodeBase64(const Source: Tbytes; const IsURL, MultiLines, Padding: Boolean) : AnsiString;
 Function BytesToStr(const aBytes: TBytes): string; overload;
 
 // Fill Count bytes at Buffer with TrySecureRandomBytes; when ZeroBytesAllowed is False, zero bytes are drawn again.
 // False with a zeroed buffer when no secure random bytes are available; True without filling for Count <= 0.
-Function CryptoGetRandomBytes(Buffer: PByte; const Count: Integer; ZeroBytesAllowed: boolean = true): Boolean;
+Function CryptoGetRandomBytes(Buffer: PByte; const Count: SizeInt; ZeroBytesAllowed: boolean = true): Boolean;
 Function ExtractBetween(const ASource,aStart,aEnd : String) : String;
 // True when the aSize bytes at A and B are equal. The time taken does not depend on the contents.
-Function ConstantTimeEqual(A, B: PByte; aSize: Integer): Boolean;
+Function ConstantTimeEqual(A, B: PByte; aSize : SizeInt): Boolean;
 
 Type
-  TGetRandomBytes = function(aBytes : PByte; aCount: Integer): Boolean;
+  TGetRandomBytes = function(aBytes : PByte; aCount: SizeInt): Boolean;
 
 // Fill aCount bytes at aBytes from the operating system's cryptographic random source.
 // Uses BCryptGenRandom on Windows, getrandom on Linux, arc4random_buf on Darwin,
 // random_get on WASI and /dev/urandom on other Unix systems. Returns False if no such source is available.
-Function OSGetRandomBytes(aBytes : PByte; aCount: Integer): Boolean;
+Function OSGetRandomBytes(aBytes : PByte; aCount: SizeInt): Boolean;
 
 // True if OSGetRandomBytes is supported on this target.
 Function OSRandomBytesAvailable : Boolean;
 
 // Fill aCount bytes at aBytes from the RTL Random. Not cryptographically secure.
-Function InsecureRandomBytes(aBytes : PByte; aCount: Integer): Boolean;
+Function InsecureRandomBytes(aBytes : PByte; aCount: SizeInt): Boolean;
 
 // True when GetRandomBytes is set and is not InsecureRandomBytes.
 Function CryptoRandomBytesAvailable : Boolean;
 
 // Fill aCount bytes at aBytes from GetRandomBytes. False, with the bytes zeroed, when CryptoRandomBytesAvailable
 // is False or the source fails; True without filling for aCount <= 0.
-Function TrySecureRandomBytes(aBytes : PByte; aCount: Integer) : Boolean;
+Function TrySecureRandomBytes(aBytes : PByte; aCount: SizeInt) : Boolean;
 // Fill aCount bytes at aBytes from GetRandomBytes. EHashUtil when CryptoRandomBytesAvailable is False or the source fails.
-Procedure SecureRandomBytes(aBytes : PByte; aCount: Integer); overload;
+Procedure SecureRandomBytes(aBytes : PByte; aCount: SizeInt); overload;
 // aCount bytes from GetRandomBytes. EHashUtil when CryptoRandomBytesAvailable is False or the source fails.
-Function SecureRandomBytes(aCount: Integer) : TBytes; overload;
+Function SecureRandomBytes(aCount: SizeInt) : TBytes; overload;
 
 var
   // Random byte source used by this package (RSA, ECC, one-time passwords), through TrySecureRandomBytes.
@@ -126,11 +126,15 @@ resourcestring
   SErrRandomCount = 'Invalid random byte count: %d';
   SErrNoSecureRandom = 'No cryptographically secure random source is available';
   SErrSecureRandomFailed = 'The cryptographically secure random source failed';
+  SErrHexDigit = 'Invalid hex digit "%s" at position %d';
+  SErrHexOddLength = 'Hex string has an odd length: %d';
 
 Const
   HexDigits: Array[0..15] of AnsiChar = ('0','1','2','3','4','5','6','7','8','9','A','B','C','D','E','F');
+  // Largest byte count passed to a single OS random call
+  RandomChunk = 1 shl 30;
 
-procedure BytesFromVar(out aBytes: TBytes; aLocation: Pointer; aSize: Integer);
+procedure BytesFromVar(out aBytes: TBytes; aLocation: Pointer; aSize : SizeInt);
 
 begin
   aBytes:=[];
@@ -139,16 +143,16 @@ begin
     Move(aLocation^,aBytes[0],aSize);
 end;
 
-function BytesFromVar(aLocation: Pointer; aSize: Integer): TBytes;
+function BytesFromVar(aLocation: Pointer; aSize : SizeInt): TBytes;
 
 begin
   BytesFromVar(Result,aLocation,aSize);
 end;
 
-procedure BytesToVar(const aBytes: TBytes; out aLocation; aSize: Integer);
+procedure BytesToVar(const aBytes: TBytes; out aLocation; aSize : SizeInt);
 
 var
-  lCount: Integer;
+  lCount: SizeInt;
 
 begin
   if aSize<=0 then
@@ -192,35 +196,59 @@ end;
 Procedure HexStrToBytes(Const aHexStr : AnsiString; out aBytes : TBytes); overload;
 
   // Value of hex digit at position aPos, EHashUtil for any other character.
-  function DigitValue(aPos: Integer): Byte;
+  function DigitValue(aPos: SizeInt): Byte;
   begin
     case aHexStr[aPos] of
       '0'..'9': Result:=Ord(aHexStr[aPos])-Ord('0');
       'A'..'F': Result:=Ord(aHexStr[aPos])-Ord('A')+10;
       'a'..'f': Result:=Ord(aHexStr[aPos])-Ord('a')+10;
     else
-      raise EHashUtil.CreateFmt('Invalid hex digit "%s" at position %d',[aHexStr[aPos],aPos]);
+      raise EHashUtil.CreateFmt(SErrHexDigit,[aHexStr[aPos],aPos]);
     end;
   end;
 
 Var
-  I : Integer;
+  lPos : SizeInt;
+  lOut : PByte;
 
 begin
   aBytes:=[];
   if Odd(Length(aHexStr)) then
-    raise EHashUtil.CreateFmt('Hex string has an odd length: %d',[Length(aHexStr)]);
+    raise EHashUtil.CreateFmt(SErrHexOddLength,[Length(aHexStr)]);
   SetLength(aBytes, Length(aHexStr) div 2);
-  for I:=0 to Length(aBytes)-1 do
-    aBytes[I]:=(DigitValue(2*I+1) shl 4) or DigitValue(2*I+2);
+  lOut:=PByte(aBytes);
+  lPos:=1;
+  while lPos<Length(aHexStr) do
+    begin
+    lOut^:=(DigitValue(lPos) shl 4) or DigitValue(lPos+1);
+    Inc(lOut);
+    Inc(lPos,2);
+    end;
 end;
 
 
 procedure HexStrToBytes(const aHexStr: UnicodeString; out aBytes: TBytes);
 
+var
+  lChar, lEnd: PWideChar;
+  lAnsi: AnsiString;
+  lOut: PAnsiChar;
+
 begin
-  // Hex digits are ASCII
-  HexStrToBytes(AnsiString(aHexStr),aBytes);
+  lAnsi:='';
+  SetLength(lAnsi,Length(aHexStr));
+  lChar:=PWideChar(aHexStr);
+  lEnd:=lChar+Length(aHexStr);
+  lOut:=PAnsiChar(lAnsi);
+  while lChar<lEnd do
+    begin
+    if Ord(lChar^)>127 then
+      raise EHashUtil.CreateFmt(SErrHexDigit,['U+'+IntToHex(Ord(lChar^),4),lChar-PWideChar(aHexStr)+1]);
+    lOut^:=AnsiChar(Ord(lChar^));
+    Inc(lChar);
+    Inc(lOut);
+    end;
+  HexStrToBytes(lAnsi,aBytes);
 end;
 
 function BytesToHexStr(const aSource: AnsiString): Ansistring;
@@ -235,20 +263,20 @@ begin
   BytesToHexStr(aHexStr,PByte(PAnsiChar(aSource)),Length(aSource))
 end;
 
-procedure BytesToHexStr(out aHexStr : AnsiString; aBytes : PByte; aSize : Integer);
+procedure BytesToHexStr(out aHexStr : AnsiString; aBytes : PByte; aSize : SizeInt);
 var
-  I: Integer;
-  PB : Pbyte;
+  PB, PEnd : Pbyte;
   PC : PAnsiChar;
 
 begin
   aHexStr:='';
-  if aSize=0 then
+  if aSize<=0 then
     exit;
   SetLength(aHexStr,aSize*2);
   PB:=aBytes;
+  PEnd:=aBytes+aSize;
   PC:=PAnsiChar(aHexStr);
-  for I:=0 to aSize-1 do
+  while PB<PEnd do
     begin
     PC^:=HexDigits[PB^ shr 4];
     Inc(PC);
@@ -258,19 +286,19 @@ begin
     end;
 end;
 
-procedure BytesToHexStr(out aHexStr: AnsiString; aBytes: TBytes);
+procedure BytesToHexStr(out aHexStr: AnsiString; const aBytes: TBytes);
 
 begin
   BytesToHexStr(aHexStr,PByte(aBytes),Length(aBytes));
 end;
 
-function BytesToHexStr(aBytes: TBytes): AnsiString;
+function BytesToHexStr(const aBytes: TBytes): AnsiString;
 
 begin
   BytesToHexStr(Result,aBytes);
 end;
 
-procedure BytesToHexStrAppend(aBytes: TBytes; var aHexStr: AnsiString);
+procedure BytesToHexStrAppend(const aBytes: TBytes; var aHexStr: AnsiString);
 
 begin
   aHexStr:=aHexStr+BytesToHexStr(aBytes);
@@ -297,7 +325,7 @@ begin
   end;
 end;
 
-procedure BytesEncodeBase64(Source: Tbytes; out Dest: AnsiString; const IsURL, MultiLines, Padding: Boolean);
+procedure BytesEncodeBase64(const Source: Tbytes; out Dest: AnsiString; const IsURL, MultiLines, Padding: Boolean);
 
 const
   FCodingTable: string = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
@@ -422,7 +450,7 @@ begin
   SetLength(Dest,DestSize);
 end;
 
-function BytesEncodeBase64(Source: Tbytes; const IsURL, MultiLines,
+function BytesEncodeBase64(const Source: Tbytes; const IsURL, MultiLines,
   Padding: Boolean): AnsiString;
 
 begin
@@ -436,48 +464,61 @@ begin
   Move(aBytes[0],Result[1],length(aBytes));
 end;
 
-function CryptoGetRandomBytes(Buffer: PByte; const Count: Integer;
+function CryptoGetRandomBytes(Buffer: PByte; const Count: SizeInt;
   ZeroBytesAllowed: boolean): Boolean;
 
 var
-  I: Integer;
+  P, PEnd: PByte;
   B: Byte;
 
 begin
   if Count<=0 then
     Exit(True);
   Result:=TrySecureRandomBytes(Buffer,Count);
-  if Result and not ZeroBytesAllowed then
-    for I:=0 to Count-1 do
-      while Buffer[I]=0 do
+  if not (Result and not ZeroBytesAllowed) then
+    Exit;
+  P:=Buffer;
+  PEnd:=Buffer+Count;
+  while P<PEnd do
+    begin
+    while P^=0 do
+      begin
+      if not TrySecureRandomBytes(@B,1) then
         begin
-        if not TrySecureRandomBytes(@B,1) then
-          begin
-          FillChar(Buffer^,Count,0);
-          Exit(False);
-          end;
-        Buffer[I]:=B;
+        FillChar(Buffer^,Count,0);
+        Exit(False);
         end;
+      P^:=B;
+      end;
+    Inc(P);
+    end;
 end;
 
 
-function ConstantTimeEqual(A, B: PByte; aSize: Integer): Boolean;
+function ConstantTimeEqual(A, B: PByte; aSize : SizeInt): Boolean;
 
 var
-  I: Integer;
+  AEnd: PByte;
   Diff: Byte;
 
 begin
   Diff:=0;
-  for I:=0 to aSize-1 do
-    Diff:=Diff or (A[I] xor B[I]);
+  AEnd:=A;
+  if aSize>0 then
+    AEnd:=A+aSize;
+  while A<AEnd do
+    begin
+    Diff:=Diff or (A^ xor B^);
+    Inc(A);
+    Inc(B);
+    end;
   Result:=Diff=0;
 end;
 
 function ExtractBetween(const ASource, aStart, aEnd: String): String;
 
 Var
-  P1,P2 : Integer;
+  P1,P2 : SizeInt;
 
 begin
   Result:='';
@@ -489,40 +530,52 @@ begin
   Result:=Copy(aSource,P1,P2-P1);
 end;
 
-function InsecureRandomBytes(aBytes : PByte; aCount: Integer): Boolean;
+function InsecureRandomBytes(aBytes : PByte; aCount: SizeInt): Boolean;
 
 Var
-  i: Integer;
-  P : PByte;
+  P, PEnd : PByte;
 begin
   P:=aBytes;
-  i:=0;
-  while i<aCount do
+  PEnd:=aBytes;
+  if aCount>0 then
+    PEnd:=aBytes+aCount;
+  while P<PEnd do
     begin
     P^:=Random(256);
     Inc(P);
-    inc(i);
     end;
   Result:=True;
 end;
 
 {$IF DEFINED(UNIX) and not DEFINED(DARWIN)}
 // Fill aCount bytes at aBytes from /dev/urandom.
-function DevURandomBytes(aBytes : PByte; aCount: Integer): Boolean;
+function DevURandomBytes(aBytes : PByte; aCount: SizeInt): Boolean;
 
 var
   lHandle: THandle;
-  lRead: Integer;
+  lRead, lChunk: Longint;
 
 begin
   Result:=False;
+{$IFDEF LINUX}
+  repeat
+    lHandle:=fpOpen('/dev/urandom',O_RDONLY or O_CLOEXEC);
+  until (lHandle<>-1) or (fpgeterrno<>ESysEINTR);
+  if lHandle=-1 then
+    Exit;
+{$ELSE}
   lHandle:=FileOpen('/dev/urandom',fmOpenRead or fmShareDenyNone);
   if lHandle=THandle(-1) then
     Exit;
+{$ENDIF}
   try
     while aCount>0 do
       begin
-      lRead:=FileRead(lHandle,aBytes^,aCount);
+      if aCount>RandomChunk then
+        lChunk:=RandomChunk
+      else
+        lChunk:=aCount;
+      lRead:=FileRead(lHandle,aBytes^,lChunk);
       if lRead<=0 then
         Exit;
       Inc(aBytes,lRead);
@@ -536,18 +589,32 @@ end;
 {$ENDIF}
 
 
-function OSGetRandomBytes(aBytes : PByte; aCount: Integer): Boolean;
+function OSGetRandomBytes(aBytes : PByte; aCount: SizeInt): Boolean;
 
 {$IFDEF LINUX}
 var
   lRead: ssize_t;
+{$ENDIF}
+{$IFDEF MSWINDOWS}
+var
+  lChunk: Longint;
 {$ENDIF}
 
 begin
   if aCount<=0 then
     Exit(aCount=0);
 {$IF DEFINED(MSWINDOWS)}
-  Result:=BCryptGenRandom(Nil,aBytes,aCount,BCRYPT_USE_SYSTEM_PREFERRED_RNG)=0;
+  Result:=True;
+  while Result and (aCount>0) do
+    begin
+    if aCount>RandomChunk then
+      lChunk:=RandomChunk
+    else
+      lChunk:=aCount;
+    Result:=BCryptGenRandom(Nil,aBytes,lChunk,BCRYPT_USE_SYSTEM_PREFERRED_RNG)=0;
+    Inc(aBytes,lChunk);
+    Dec(aCount,lChunk);
+    end;
 {$ELSEIF DEFINED(DARWIN)}
   arc4random_buf(aBytes,aCount);
   Result:=True;
@@ -556,9 +623,9 @@ begin
   while aCount>0 do
     begin
     lRead:=getrandom(aBytes,aCount,0);
-    if lRead<0 then
+    if lRead<=0 then
       begin
-      if fpgeterrno=ESysEINTR then
+      if (lRead<0) and (fpgeterrno=ESysEINTR) then
         Continue;
       // Kernels before 3.17 have no getrandom.
       Exit(DevURandomBytes(aBytes,aCount));
@@ -594,7 +661,7 @@ begin
 end;
 
 
-function TrySecureRandomBytes(aBytes : PByte; aCount: Integer) : Boolean;
+function TrySecureRandomBytes(aBytes : PByte; aCount: SizeInt) : Boolean;
 
 begin
   if aCount<=0 then
@@ -605,7 +672,7 @@ begin
 end;
 
 
-procedure SecureRandomBytes(aBytes : PByte; aCount: Integer);
+procedure SecureRandomBytes(aBytes : PByte; aCount: SizeInt);
 
 begin
   if aCount<0 then
@@ -619,7 +686,7 @@ begin
 end;
 
 
-function SecureRandomBytes(aCount: Integer) : TBytes;
+function SecureRandomBytes(aCount: SizeInt) : TBytes;
 
 begin
   Result:=[];

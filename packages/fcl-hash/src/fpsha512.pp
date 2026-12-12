@@ -88,6 +88,9 @@ Type
     class Function StreamBase64(aStream: TStream; isURL : Boolean): AnsiString; static; overload;
     // HKDF : Derive key of desired length from a salt,input key and info  (RF5869, using HMACSHA512) .
     class function HKDF(const Salt, IKM, Info: TBytes; var Output: TBytes; const DesiredLen: Integer): Boolean; static;
+    // PBKDF2 (RFC 8018) with HMACSHA512: derive DesiredLen bytes from Password and Salt in Iterations rounds.
+    // False with an empty Output when Iterations is less than 1 or DesiredLen is negative.
+    class function PBKDF2(const Password, Salt: TBytes; Iterations: Integer; var Output: TBytes; const DesiredLen: Integer): Boolean; static;
   end;
 
   TSHA384Digest = packed array[0..47] of Byte;
@@ -250,7 +253,7 @@ begin
   if Index >= 112 then
     Compress;
   PQWord(@Buffer[112])^ := 0;
-  PQWord(@Buffer[120])^ := SwapEndian(QWord(TotalLength));
+  PQWord(@Buffer[120])^ := NtoBE(QWord(TotalLength));
   Compress;
   For I:=0 to 7 do
     Context[i] := NtoBE(Context[i]);
@@ -641,26 +644,113 @@ begin
   // RFC 5869: at most 255 blocks
   if (DesiredLen<0) or (DesiredLen>255*SizeOf(T)) then
     Exit(False);
-  Result := HMAC(PByte(Salt), System.Length(Salt), PByte(IKM), Length(IKM), PRK);
-  if not Result then
-    Exit;
-  Round := 1;
-  while System.Length(Output) < DesiredLen do
-  begin
-    if System.Length(Output) = 0 then
-      Result := HMAC(@PRK, SizeOf(PRK), PByte(Info), System.Length(Info), @Round, SizeOf(Round), nil, 0, T)
-    else
-      Result := HMAC(@PRK, SizeOf(PRK), @T, SizeOf(T), PByte(Info), System.Length(Info), @Round, SizeOf(Round), T);
+  try
+    Result := HMAC(PByte(Salt), System.Length(Salt), PByte(IKM), Length(IKM), PRK);
     if not Result then
       Exit;
-    Output:=Concat(OutPut,BytesFromVar(@T,SizeOf(T)));
-    if Length(Output) >= DesiredLen then
-      Break;
-    Inc(Round);
+    Round := 1;
+    while System.Length(Output) < DesiredLen do
+    begin
+      if System.Length(Output) = 0 then
+        Result := HMAC(@PRK, SizeOf(PRK), PByte(Info), System.Length(Info), @Round, SizeOf(Round), nil, 0, T)
+      else
+        Result := HMAC(@PRK, SizeOf(PRK), @T, SizeOf(T), PByte(Info), System.Length(Info), @Round, SizeOf(Round), T);
+      if not Result then
+        Exit;
+      Output:=Concat(OutPut,BytesFromVar(@T,SizeOf(T)));
+      if Length(Output) >= DesiredLen then
+        Break;
+      Inc(Round);
+    end;
+    SetLength(Output,DesiredLen);
+  finally
+    FillChar(PRK,SizeOf(PRK),0);
+    FillChar(T,SizeOf(T),0);
   end;
-  SetLength(Output,DesiredLen);
-  FillChar(PRK,SizeOf(PRK),0);
-  FillChar(T,SizeOf(T),0);
+end;
+
+class function TSHA512.PBKDF2(const Password, Salt: TBytes; Iterations: Integer; var Output: TBytes; const DesiredLen: Integer): Boolean;
+
+var
+  lKey, lPad: THashBuffer;
+  lInner, lOuter, lCtx: TSHA512;
+  lU, lT: TSHA512Digest;
+  lCounter: array[0..3] of Byte;
+  lBlock: UInt32;
+  lPos, lCount, I, J: Integer;
+
+  // HMAC of Data1 followed by Data2 into lU, from the keyed inner and outer states.
+  procedure Mac(Data1: PByte; Size1: SizeUInt; Data2: PByte; Size2: SizeUInt);
+
+  begin
+    lCtx:=lInner;
+    lCtx.Update(Data1,Size1);
+    lCtx.Update(Data2,Size2);
+    lCtx.Final;
+    lU:=lCtx.Digest;
+    lCtx:=lOuter;
+    lCtx.Update(@lU,SizeOf(lU));
+    lCtx.Final;
+    lU:=lCtx.Digest;
+  end;
+
+begin
+  Output:=[];
+  if (Iterations<1) or (DesiredLen<0) then
+    Exit(False);
+  lKey:=Default(THashBuffer);
+  if System.Length(Password)>SizeOf(lKey) then
+    begin
+    lCtx.Init;
+    lCtx.Update(Password);
+    lCtx.Final;
+    System.Move(lCtx.Digest,lKey,SizeOf(lCtx.Digest));
+    end
+  else if System.Length(Password)>0 then
+    System.Move(Password[0],lKey,System.Length(Password));
+  try
+    for I:=0 to High(lPad) do
+      lPad[I]:=lKey[I] xor $36;
+    lInner.Init;
+    lInner.Update(@lPad,SizeOf(lPad));
+    for I:=0 to High(lPad) do
+      lPad[I]:=lKey[I] xor $5C;
+    lOuter.Init;
+    lOuter.Update(@lPad,SizeOf(lPad));
+    SetLength(Output,DesiredLen);
+    lPos:=0;
+    lBlock:=1;
+    while lPos<DesiredLen do
+      begin
+      lCounter[0]:=Byte(lBlock shr 24);
+      lCounter[1]:=Byte(lBlock shr 16);
+      lCounter[2]:=Byte(lBlock shr 8);
+      lCounter[3]:=Byte(lBlock);
+      Mac(PByte(Salt),System.Length(Salt),@lCounter,SizeOf(lCounter));
+      lT:=lU;
+      for I:=2 to Iterations do
+        begin
+        Mac(@lU,SizeOf(lU),nil,0);
+        for J:=0 to High(lT) do
+          lT[J]:=lT[J] xor lU[J];
+        end;
+      lCount:=DesiredLen-lPos;
+      if lCount>SizeOf(lT) then
+        lCount:=SizeOf(lT);
+      System.Move(lT,Output[lPos],lCount);
+      Inc(lPos,lCount);
+      Inc(lBlock);
+      end;
+    Result:=True;
+  finally
+    FillChar(lKey,SizeOf(lKey),0);
+    FillChar(lPad,SizeOf(lPad),0);
+    FillChar(lInner,SizeOf(lInner),0);
+    FillChar(lOuter,SizeOf(lOuter),0);
+    FillChar(lCtx,SizeOf(lCtx),0);
+    FillChar(lU,SizeOf(lU),0);
+    FillChar(lT,SizeOf(lT),0);
+  end;
 end;
 
 { ----------------------------------------------------------------------
@@ -912,26 +1002,29 @@ begin
   // RFC 5869: at most 255 blocks
   if (DesiredLen<0) or (DesiredLen>255*SizeOf(T)) then
     Exit(False);
-  Result := HMAC(PByte(Salt), System.Length(Salt), PByte(IKM), Length(IKM), PRK);
-  if not Result then
-    Exit;
-  Round := 1;
-  while System.Length(Output) < DesiredLen do
-  begin
-    if System.Length(Output) = 0 then
-      Result := HMAC(@PRK, SizeOf(PRK), PByte(Info), System.Length(Info), @Round, SizeOf(Round), nil, 0, T)
-    else
-      Result := HMAC(@PRK, SizeOf(PRK), @T, SizeOf(T), PByte(Info), System.Length(Info), @Round, SizeOf(Round), T);
+  try
+    Result := HMAC(PByte(Salt), System.Length(Salt), PByte(IKM), Length(IKM), PRK);
     if not Result then
       Exit;
-    Output:=Concat(OutPut,BytesFromVar(@T,SizeOf(T)));
-    if Length(Output) >= DesiredLen then
-      Break;
-    Inc(Round);
+    Round := 1;
+    while System.Length(Output) < DesiredLen do
+    begin
+      if System.Length(Output) = 0 then
+        Result := HMAC(@PRK, SizeOf(PRK), PByte(Info), System.Length(Info), @Round, SizeOf(Round), nil, 0, T)
+      else
+        Result := HMAC(@PRK, SizeOf(PRK), @T, SizeOf(T), PByte(Info), System.Length(Info), @Round, SizeOf(Round), T);
+      if not Result then
+        Exit;
+      Output:=Concat(OutPut,BytesFromVar(@T,SizeOf(T)));
+      if Length(Output) >= DesiredLen then
+        Break;
+      Inc(Round);
+    end;
+    SetLength(Output,DesiredLen);
+  finally
+    FillChar(PRK,SizeOf(PRK),0);
+    FillChar(T,SizeOf(T),0);
   end;
-  SetLength(Output,DesiredLen);
-  FillChar(PRK,SizeOf(PRK),0);
-  FillChar(T,SizeOf(T),0);
 end;
 
 

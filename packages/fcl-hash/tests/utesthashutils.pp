@@ -46,6 +46,21 @@ end;
 
 
 procedure TTestHashUtils.TestHexStrToBytesUnicodeString;
+
+  // True when HexStrToBytes raises EHashUtil for aHex
+  function UnicodeRaises(const aHex: UnicodeString): Boolean;
+  var
+    lOut: TBytes;
+  begin
+    Result:=False;
+    try
+      HexStrToBytes(aHex,lOut);
+    except
+      on EHashUtil do
+        Result:=True;
+    end;
+  end;
+
 var
   lBytes: TBytes;
 begin
@@ -54,6 +69,9 @@ begin
   AssertEquals('Hex','0A1BFF00',UpperCase(BytesToHexStr(lBytes)));
   HexStrToBytes(UnicodeString(''),lBytes);
   AssertEquals('Empty string',0,Length(lBytes));
+  AssertTrue('Fullwidth digit rejected',UnicodeRaises(UnicodeString('0')+WideChar($FF11)));
+  AssertTrue('Fullwidth letter rejected',UnicodeRaises(WideChar($FF21)+UnicodeString('0')));
+  AssertTrue('Latin-1 character rejected',UnicodeRaises(UnicodeString('0')+WideChar($E9)));
 end;
 
 
@@ -118,7 +136,7 @@ var
   SeedCalls: Integer;
 
 // Random source that fails the first request and fills later ones with 1, 2, 3, ...
-function FailFirstRandomBytes(aBytes: PByte; aCount: Integer): Boolean;
+function FailFirstRandomBytes(aBytes: PByte; aCount: SizeInt): Boolean;
 var
   I: Integer;
 begin
@@ -132,7 +150,7 @@ end;
 
 
 // Random source that always fails, counted by SeedCalls
-function NoRandomBytes(aBytes: PByte; aCount: Integer): Boolean;
+function NoRandomBytes(aBytes: PByte; aCount: SizeInt): Boolean;
 begin
   Inc(SeedCalls);
   Result:=False;
@@ -431,6 +449,11 @@ begin
     AssertTrue('Character between 9 and A rejected',StringToBI(lContext,'1:')=nil);
     AssertTrue('Character above the ASCII range rejected',StringToBI(lContext,'1'#200)=nil);
     AssertEquals('Rejected bigints are released',lFree,lContext.FreeCount);
+    lBI:=StringToBI(lContext,'');
+    AssertTrue('Empty string gives a bigint',lBI<>nil);
+    AssertEquals('Empty string gives one component',1,lBI^.Size);
+    AssertEquals('Empty string gives zero',0,lBI^.Components[0]);
+    BIRelease(lContext,lBI);
   finally
     BITerminate(lContext);
   end;

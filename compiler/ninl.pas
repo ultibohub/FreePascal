@@ -2522,6 +2522,15 @@ implementation
         else
           begin
             case inlinenumber of
+              in_hasweakref_x:
+                { a constant as soon as the type is known, so that a constant
+                  declaration can use it; a generic's own parameter is decided
+                  in each specialization, and a structure still being declared
+                  once its fields are all known }
+                if (left.resultdef.typ<>undefineddef) and
+                   not(df_generic in left.resultdef.defoptions) and
+                   (left.resultdef<>current_structdef) then
+                  result:=cordconstnode.create(ord(has_weak_ref(left.resultdef)),pasbool1type,false);
               in_lo_long,
               in_hi_long,
               in_lo_qword,
@@ -3645,7 +3654,8 @@ implementation
                   resultdef:=typekindtype;
                 end;
 
-              in_ismanagedtype_x:
+              in_ismanagedtype_x,
+              in_hasweakref_x:
                 begin
                   if target_info.system in systems_managed_vm then
                     message(parser_e_feature_unsupported_for_vm);
@@ -4181,7 +4191,36 @@ implementation
                    set_varstate(left,vs_read,[vsf_must_be_valid]);
                    if not is_integer(left.resultdef) then
                      CGMessage1(type_e_integer_expr_expected,left.resultdef.typename);
-                   resultdef:=left.resultdef;
+
+                   { Here are the popcnt result sizes that we use:
+
+                   | parameter size | 8-bit ALU | 16-bit ALU | 32-bit ALU | 64-bit ALU |
+                   | -------------- | --------- | ---------- | ---------- | ---------- |
+                   |        8       |     8     |     16     |     16     |     16     |
+                   |       16       |     8     |     16     |     16     |     16     |
+                   |       32       |     8     |     16     |     32     |     32     |
+                   |       64       |     8     |     16     |     32     |     64     |
+                   }
+
+                   case torddef(left.resultdef).ordtype of
+                     u8bit,s8bit,
+                     u16bit,s16bit:
+{$ifdef cpu8bitalu}
+                       resultdef:=u8inttype;
+{$else cpu8bitalu}
+                       resultdef:=u16inttype;
+{$endif cpu8bitalu}
+                     u32bit,s32bit:
+{$ifdef cpu64bitalu}
+                       resultdef:=u32inttype;
+{$else cpu64bitalu}
+                       resultdef:=aluuinttype;
+{$endif cpu64bitalu}
+                     u64bit,s64bit:
+                       resultdef:=aluuinttype;
+                     else
+                       internalerror(2026120601);
+                   end;
                  end;
 
               in_objc_selector_x:
@@ -4481,6 +4520,14 @@ implementation
           in_ismanagedtype_x:
             begin
               if left.resultdef.needs_inittable then
+                result:=cordconstnode.create(1,resultdef,false)
+              else
+                result:=cordconstnode.create(0,resultdef,false);
+            end;
+
+          in_hasweakref_x:
+            begin
+              if has_weak_ref(left.resultdef) then
                 result:=cordconstnode.create(1,resultdef,false)
               else
                 result:=cordconstnode.create(0,resultdef,false);
@@ -5071,7 +5118,10 @@ implementation
          newstatement: tstatementnode;
          newblock: tblocknode;
          hdef: tdef;
+         oldlocalswitches: tlocalswitches;
        begin
+         oldlocalswitches := current_settings.localswitches;
+         current_settings.localswitches := localswitches;
          newblock := internalstatements(newstatement);
          { extra parameter? }
          if assigned(tcallparanode(left).right) then
@@ -5129,9 +5179,13 @@ implementation
 
          { addition/subtraction depending on inc/dec }
          if inlinenumber = in_inc_x then
-           hpp := caddnode.create_internal(addn,hp,hpp)
+           hpp := caddnode.create(addn,hp,hpp)
          else
-           hpp := caddnode.create_internal(subn,hp,hpp);
+           hpp := caddnode.create(subn,hp,hpp);
+
+         { inherit internal flag }
+         if nf_internal in flags then
+           include(hpp.flags,nf_internal);
 
          { assign result of addition }
 
@@ -5185,6 +5239,7 @@ implementation
            addstatement(newstatement,ctempdeletenode.create(tempnode));
          { firstpass it }
          firstpass(tnode(newblock));
+         current_settings.localswitches := oldlocalswitches;
          { return new node }
          result := newblock;
        end;

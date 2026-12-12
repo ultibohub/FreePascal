@@ -1,7 +1,7 @@
 {
-  Free Component Library: single-threaded HTTPS responder on the TLS engine. Answers each request with the
-  negotiated parameters, or with --echo sends application data back until the client closes.
-  Usage: tlsserver [--echo] [--strict-retry-order] <cert.pem> <key.pem> [port]; SSLKEYLOGFILE: key log.
+  Free Component Library: single-threaded HTTPS responder on the TLS engine, replying with the negotiated parameters;
+  GET /keyupdate first requests a KeyUpdate, --echo returns application data. Environment: SSLKEYLOGFILE (key log),
+  TLSKEYPASSWORD (password of an encrypted key). Usage: tlsserver [--echo] [--strict-retry-order] <cert> <key> [port]
 }
 program tlsserver;
 
@@ -124,6 +124,8 @@ begin
       else if (lConn.State=tcsConnected) and (Pos(#13#10#13#10,lRequest)>0) then
         begin
         lResponse:=BuildResponse(lConn);
+        if Copy(lRequest,1,15)='GET /keyupdate ' then
+          lConn.UpdateKeys(True);
         lConn.WriteApplicationData(@lResponse[1],Length(lResponse));
         lConn.Close;
         end
@@ -171,7 +173,7 @@ begin
     end;
   lCredentials:=TTLSKeyCredentials.Create;
   lCredentials.LoadCertificatesFromFile(ParamStr(lFirst));
-  lCredentials.LoadPrivateKeyFromFile(ParamStr(lFirst+1));
+  lCredentials.LoadPrivateKeyFromFile(ParamStr(lFirst+1),GetEnvironmentVariable('TLSKEYPASSWORD'));
   lCredentials.Validate;
   lConfig:=TTLSServerConfig.Create;
   lConfig.Credentials:=lCredentials;

@@ -43,7 +43,9 @@ type
   TAES = record
   private
     FRounds: Integer;
+    FHardware: Boolean;
     FRoundKeys: array[0..14] of TAESBitPlanes;
+    FKeys: array[0..15*AESBlockSize-1] of Byte;
   public
     // Expand the aKeyLen bytes at aKey (16, 24 or 32) into the round keys. EAES for another length.
     procedure Init(aKey: PByte; aKeyLen: SizeInt); overload;
@@ -53,18 +55,53 @@ type
     procedure EncryptBlocks(aIn, aOut: PByte; aCount: SizeInt);
     // Encrypt the single block aIn into aOut.
     procedure EncryptBlock(const aIn: TAESBlock; out aOut: TAESBlock);
+    // XOR aCount blocks from aIn with the encryption of successive counter blocks into aOut. aOut may be aIn.
+    // The first counter block is aCounter; the last 4 bytes are a big-endian count, incremented modulo 2^32
+    // per block. On return aCounter is the counter block after the last one used.
+    procedure EncryptCounter(var aCounter: TAESBlock; aIn, aOut: PByte; aCount: SizeInt);
+    // Decrypt aCount blocks from aIn into aOut. aOut may be aIn. Portable code, about 1 MiB/s; meant for key files.
+    procedure DecryptBlocks(aIn, aOut: PByte; aCount: SizeInt);
+    // Decrypt aLen bytes (a multiple of AESBlockSize) in CBC mode with the initialization vector aIV into aOut.
+    // aOut may be aIn. EAES when aLen is not a multiple of AESBlockSize.
+    procedure DecryptCBC(const aIV: TAESBlock; aIn, aOut: PByte; aLen: SizeInt);
     // Wipe the round keys.
     procedure Clear;
     // Number of rounds: 10, 12 or 14; 0 before Init.
     property Rounds: Integer read FRounds;
+    // True when Init selected the AES-NI code.
+    property Hardware: Boolean read FHardware;
   end;
 
+var
+  // Use AES-NI, and PCLMULQDQ in fpaesgcm, when the CPU has them. Read by TAES.Init.
+  AESUseHardware: Boolean = True;
+
+// True when the CPU has AES-NI, PCLMULQDQ and SSSE3 and this unit has code for them.
+function AESHardwareAvailable: Boolean;
+
 implementation
+
+{$IF defined(CPUX86_64) and not defined(AESPASCAL)}
+  {$DEFINE AESNI}
+{$ENDIF}
+
+{$IFDEF AESNI}
+{$IFDEF FPC_DOTTEDUNITS}
+uses
+  System.CPU;
+{$ELSE FPC_DOTTEDUNITS}
+uses
+  cpu;
+{$ENDIF FPC_DOTTEDUNITS}
+
+{$i aesx86_64.inc}
+{$ENDIF}
 
 resourcestring
   SErrKeySize = 'Invalid AES key size: %d bytes';
   SErrNotInitialized = 'AES key not initialized';
   SErrBlockCount = 'Invalid AES block count: %d';
+  SErrCBCLength = 'AES-CBC data length %d is not a multiple of the block size';
 
 const
   // Number of blocks encrypted side by side
@@ -75,6 +112,35 @@ const
 type
   TAESState = array[0..StateSize-1] of Byte;
   TBitPlanes = TAESBitPlanes;
+
+var
+  HardwareAvailable: Boolean;
+  // Inverse of the AES S-box
+  InvSBox: array[0..255] of Byte;
+
+
+function AESHardwareAvailable: Boolean;
+
+begin
+  Result:=HardwareAvailable;
+end;
+
+
+// Detect AES-NI (ECX bit 25), SSSE3 (bit 9) and PCLMULQDQ (bit 1) in CPUID leaf 1
+procedure DetectHardware;
+
+{$IFDEF AESNI}
+const
+  Needed = (1 shl 25) or (1 shl 9) or (1 shl 1);
+{$ENDIF}
+
+begin
+{$IFDEF AESNI}
+  HardwareAvailable:=(CPUID(1).ecx and Needed)=Needed;
+{$ELSE}
+  HardwareAvailable:=False;
+{$ENDIF}
+end;
 
 
 // Transpose the 8x8 bit matrix in aValue, where bit 8*R+C is row R, column C
@@ -412,12 +478,16 @@ begin
       lKeys[4*I+J]:=lKeys[4*(I-lNk)+J] xor lTemp[J];
     end;
   FillChar(FRoundKeys,SizeOf(FRoundKeys),0);
-  for I:=0 to FRounds do
-    begin
-    for B:=0 to ParallelBlocks-1 do
-      Move(lKeys[I*AESBlockSize],lTemp[B*AESBlockSize],AESBlockSize);
-    ToPlanes(lTemp,FRoundKeys[I]);
-    end;
+  FillChar(FKeys,SizeOf(FKeys),0);
+  FHardware:=AESUseHardware and HardwareAvailable;
+  Move(lKeys,FKeys,(FRounds+1)*AESBlockSize);
+  if not FHardware then
+    for I:=0 to FRounds do
+      begin
+      for B:=0 to ParallelBlocks-1 do
+        Move(lKeys[I*AESBlockSize],lTemp[B*AESBlockSize],AESBlockSize);
+      ToPlanes(lTemp,FRoundKeys[I]);
+      end;
   FillChar(lKeys,SizeOf(lKeys),0);
   FillChar(lTemp,SizeOf(lTemp),0);
 end;
@@ -436,12 +506,28 @@ var
   R, lCount: Integer;
   lState: TAESState;
   lQ: TBitPlanes;
+{$IFDEF AESNI}
+  lJob: TAESNIJob;
+{$ENDIF}
 
 begin
   if aCount<0 then
     Raise EAES.CreateFmt(SErrBlockCount,[aCount]);
   if FRounds=0 then
     Raise EAES.Create(SErrNotInitialized);
+{$IFDEF AESNI}
+  if FHardware then
+    begin
+    lJob:=Default(TAESNIJob);
+    lJob.Keys:=@FKeys;
+    lJob.Rounds:=FRounds;
+    lJob.Src:=aIn;
+    lJob.Dst:=aOut;
+    lJob.Blocks:=aCount;
+    AESNIEncryptBlocks(lJob);
+    Exit;
+    end;
+{$ENDIF}
   while aCount>0 do
     begin
     if aCount>ParallelBlocks then
@@ -480,12 +566,213 @@ begin
 end;
 
 
+{$push}{$R-}{$Q-}
+procedure TAES.EncryptCounter(var aCounter: TAESBlock; aIn, aOut: PByte; aCount: SizeInt);
+
+var
+  B, I, lBlocks: Integer;
+  lCounter: DWord;
+  lStream: TAESState;
+{$IFDEF AESNI}
+  lJob: TAESNIJob;
+{$ENDIF}
+
+begin
+  if aCount<0 then
+    Raise EAES.CreateFmt(SErrBlockCount,[aCount]);
+  if FRounds=0 then
+    Raise EAES.Create(SErrNotInitialized);
+{$IFDEF AESNI}
+  if FHardware then
+    begin
+    lJob:=Default(TAESNIJob);
+    lJob.Keys:=@FKeys;
+    lJob.Rounds:=FRounds;
+    lJob.Counter:=@aCounter;
+    lJob.Src:=aIn;
+    lJob.Dst:=aOut;
+    lJob.Blocks:=aCount;
+    AESNICounterBlocks(lJob);
+    Exit;
+    end;
+{$ENDIF}
+  lCounter:=(DWord(aCounter[12]) shl 24) or (DWord(aCounter[13]) shl 16) or (DWord(aCounter[14]) shl 8) or aCounter[15];
+  while aCount>0 do
+    begin
+    if aCount>ParallelBlocks then
+      lBlocks:=ParallelBlocks
+    else
+      lBlocks:=aCount;
+    for B:=0 to lBlocks-1 do
+      begin
+      Move(aCounter,lStream[B*AESBlockSize],12);
+      lStream[B*AESBlockSize+12]:=Byte(lCounter shr 24);
+      lStream[B*AESBlockSize+13]:=Byte(lCounter shr 16);
+      lStream[B*AESBlockSize+14]:=Byte(lCounter shr 8);
+      lStream[B*AESBlockSize+15]:=Byte(lCounter);
+      Inc(lCounter);
+      end;
+    EncryptBlocks(@lStream,@lStream,lBlocks);
+    for I:=0 to lBlocks*AESBlockSize-1 do
+      aOut[I]:=aIn[I] xor lStream[I];
+    Inc(aIn,lBlocks*AESBlockSize);
+    Inc(aOut,lBlocks*AESBlockSize);
+    Dec(aCount,lBlocks);
+    end;
+  aCounter[12]:=Byte(lCounter shr 24);
+  aCounter[13]:=Byte(lCounter shr 16);
+  aCounter[14]:=Byte(lCounter shr 8);
+  aCounter[15]:=Byte(lCounter);
+  FillChar(lStream,SizeOf(lStream),0);
+end;
+{$pop}
+
+
+{$push}{$R-}{$Q-}
+// Fill InvSBox from the S-box circuit
+procedure InitInvSBox;
+
+var
+  I, J: Integer;
+  lState: TAESState;
+
+begin
+  for I:=0 to 3 do
+    begin
+    for J:=0 to StateSize-1 do
+      lState[J]:=I*StateSize+J;
+    SubBytes(lState);
+    for J:=0 to StateSize-1 do
+      InvSBox[lState[J]]:=I*StateSize+J;
+    end;
+end;
+
+
+// InvSBox[aX], reading every entry of the table
+function InvSub(aX: Byte): Byte;
+
+var
+  I: Integer;
+  lDiff, lMask: DWord;
+
+begin
+  Result:=0;
+  for I:=0 to 255 do
+    begin
+    lDiff:=DWord(I xor aX)-DWord(1);
+    lMask:=DWord(0)-((lDiff shr 31) and 1);
+    Result:=Result or (InvSBox[I] and Byte(lMask));
+    end;
+end;
+
+
+// aX times 2 in GF(2^8)
+function XTime(aX: Byte): Byte; inline;
+
+begin
+  Result:=Byte((aX shl 1) xor ($1B and (0-(aX shr 7))));
+end;
+
+
+// aX times aY in GF(2^8), without branching on aX
+function GMul(aX, aY: Byte): Byte;
+
+var
+  I: Integer;
+
+begin
+  Result:=0;
+  for I:=0 to 7 do
+    begin
+    Result:=Result xor (aX and Byte(0-((aY shr I) and 1)));
+    aX:=XTime(aX);
+    end;
+end;
+
+
+procedure TAES.DecryptBlocks(aIn, aOut: PByte; aCount: SizeInt);
+
+var
+  B, C, I, R: Integer;
+  lState, lTemp: TAESBlock;
+
+begin
+  if aCount<0 then
+    Raise EAES.CreateFmt(SErrBlockCount,[aCount]);
+  if FRounds=0 then
+    Raise EAES.Create(SErrNotInitialized);
+  for B:=0 to aCount-1 do
+    begin
+    Move(aIn^,lState,AESBlockSize);
+    for I:=0 to AESBlockSize-1 do
+      lState[I]:=lState[I] xor FKeys[FRounds*AESBlockSize+I];
+    for R:=FRounds-1 downto 0 do
+      begin
+      // InvShiftRows and InvSubBytes
+      for C:=0 to 3 do
+        for I:=0 to 3 do
+          lTemp[I+4*((C+I) and 3)]:=InvSub(lState[I+4*C]);
+      for I:=0 to AESBlockSize-1 do
+        lState[I]:=lTemp[I] xor FKeys[R*AESBlockSize+I];
+      if R>0 then
+        for C:=0 to 3 do
+          begin
+          lTemp[0]:=lState[4*C];
+          lTemp[1]:=lState[4*C+1];
+          lTemp[2]:=lState[4*C+2];
+          lTemp[3]:=lState[4*C+3];
+          lState[4*C]:=GMul(lTemp[0],14) xor GMul(lTemp[1],11) xor GMul(lTemp[2],13) xor GMul(lTemp[3],9);
+          lState[4*C+1]:=GMul(lTemp[0],9) xor GMul(lTemp[1],14) xor GMul(lTemp[2],11) xor GMul(lTemp[3],13);
+          lState[4*C+2]:=GMul(lTemp[0],13) xor GMul(lTemp[1],9) xor GMul(lTemp[2],14) xor GMul(lTemp[3],11);
+          lState[4*C+3]:=GMul(lTemp[0],11) xor GMul(lTemp[1],13) xor GMul(lTemp[2],9) xor GMul(lTemp[3],14);
+          end;
+      end;
+    Move(lState,aOut^,AESBlockSize);
+    Inc(aIn,AESBlockSize);
+    Inc(aOut,AESBlockSize);
+    end;
+  FillChar(lState,SizeOf(lState),0);
+  FillChar(lTemp,SizeOf(lTemp),0);
+end;
+{$pop}
+
+
+procedure TAES.DecryptCBC(const aIV: TAESBlock; aIn, aOut: PByte; aLen: SizeInt);
+
+var
+  I: Integer;
+  lPrevious, lCipher: TAESBlock;
+
+begin
+  if (aLen<0) or ((aLen mod AESBlockSize)<>0) then
+    Raise EAES.CreateFmt(SErrCBCLength,[aLen]);
+  lPrevious:=aIV;
+  while aLen>0 do
+    begin
+    Move(aIn^,lCipher,AESBlockSize);
+    DecryptBlocks(@lCipher,aOut,1);
+    for I:=0 to AESBlockSize-1 do
+      aOut[I]:=aOut[I] xor lPrevious[I];
+    lPrevious:=lCipher;
+    Inc(aIn,AESBlockSize);
+    Inc(aOut,AESBlockSize);
+    Dec(aLen,AESBlockSize);
+    end;
+  FillChar(lPrevious,SizeOf(lPrevious),0);
+end;
+
+
 procedure TAES.Clear;
 
 begin
   FillChar(FRoundKeys,SizeOf(FRoundKeys),0);
+  FillChar(FKeys,SizeOf(FKeys),0);
   FRounds:=0;
+  FHardware:=False;
 end;
 
 
+initialization
+  DetectHardware;
+  InitInvSBox;
 end.

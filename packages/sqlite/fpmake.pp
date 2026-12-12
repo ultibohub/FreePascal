@@ -57,7 +57,7 @@ begin
           AddUnit('sqlite3');
         end;
 
-    P.ExamplePath.Add('tests/');
+    P.ExamplePath.Add('examples/');
     P.Targets.AddExampleProgram('testapiv3x.pp');
     P.Targets.AddExampleProgram('test.pas');
     // 'testapiv3x.README

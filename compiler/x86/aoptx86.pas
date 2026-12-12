@@ -3246,8 +3246,8 @@ unit aoptx86;
               (hp2.typ = ait_instruction) and
               { Have to make sure it's an instruction that only reads from
                 the first operands and only writes (not reads or modifies) to
-                the last one; in essence, a pure function such as BSR, POPCNT
-                or ANDN }
+                the last one; in essence, a pure function such as TZCNT, LZCNT,
+                POPCNT or ANDN }
               (
                 (
                   (taicpu(hp2).ops = 1) and
@@ -6942,7 +6942,8 @@ unit aoptx86;
                               ) then
                               begin
                                 DebugMsg(SPeepholeOptimization + 'ADD; ADD/SUB -> SUB',p);
-                                taicpu(p).opcode := A_SUB;
+                                { sub -x is the same as add x }
+                                taicpu(p).opcode := A_ADD;
                                 taicpu(p).oper[0]^.val := -taicpu(p).oper[0]^.val;
                               end
                             else
@@ -7228,7 +7229,18 @@ unit aoptx86;
                         ) or (
                           { lea (reg1,reg1), reg1 variant }
                           (taicpu(hp1).oper[0]^.ref^.base = taicpu(p).oper[1]^.reg) and
-                          (taicpu(hp1).oper[0]^.ref^.scalefactor <= 1)
+                          (taicpu(hp1).oper[0]^.ref^.scalefactor <= 1) and
+                          { reg1 is used twice, so the first LEA must have a single register
+                            (lea (,regX,scale), reg1 with the final scale not exceeding 8)
+                            or be lea (regX,regX), reg1.  Two different registers can't be
+                            merged. }
+                          (
+                            (
+                              (taicpu(p).oper[0]^.ref^.base = NR_NO) and
+                              (taicpu(p).oper[0]^.ref^.scalefactor <= 4)
+                            ) or
+                            (taicpu(p).oper[0]^.ref^.base = taicpu(p).oper[0]^.ref^.index)
+                          )
                         )
                       ) then
                       begin
@@ -7321,6 +7333,12 @@ unit aoptx86;
                         ) or (
                           (taicpu(hp1).oper[0]^.ref^.base = taicpu(p).oper[1]^.reg) and
                           (taicpu(hp1).oper[0]^.ref^.scalefactor <= 1) and
+                          { If reg1 is the index as well (lea (reg1,reg1)), it is used twice, which
+                            can't be expressed when the first LEA has an index of its own }
+                          (
+                            (taicpu(hp1).oper[0]^.ref^.index <> taicpu(p).oper[1]^.reg) or
+                            (taicpu(p).oper[0]^.ref^.index = NR_NO)
+                          ) and
                           (
                             (
                               (taicpu(p).oper[0]^.ref^.index = NR_NO) or
@@ -8485,7 +8503,7 @@ unit aoptx86;
                               ) then
                               begin
                                 DebugMsg(SPeepholeOptimization + 'SUB; ADD/SUB -> ADD',p);
-                                taicpu(p).opcode := A_SUB;
+                                taicpu(p).opcode := A_ADD;
                                 taicpu(p).oper[0]^.val := -taicpu(p).oper[0]^.val;
                               end
                             else
@@ -8592,13 +8610,21 @@ unit aoptx86;
                     if (TmpRef.base = NR_NO) and
                        (taicpu(hp1).oper[0]^.ref^.symbol=nil) and
                        (taicpu(hp1).oper[0]^.ref^.relsymbol=nil) and
+                       { If the register is also the base of the LEA, the base must be
+                         the shifted/added value too, which can't be expressed }
+                       (taicpu(hp1).oper[0]^.ref^.base<>taicpu(p).oper[1]^.reg) and
                        { Segment register isn't a concern here }
                        ((taicpu(hp1).oper[0]^.ref^.scalefactor=0) or
-                       (taicpu(hp1).oper[0]^.ref^.scalefactor*tmpref.scalefactor<=8)) then
+                       (taicpu(hp1).oper[0]^.ref^.scalefactor*tmpref.scalefactor<=8)) and
+                       { The offset gathered so far is part of the index value, so it
+                         is scaled as well; make sure the result still fits }
+                       (abs(Int64(TmpRef.offset) * max(taicpu(hp1).oper[0]^.ref^.scalefactor, 1) +
+                         taicpu(hp1).oper[0]^.ref^.offset) <= $7FFFFFFF) then
                       begin
                         TmpBool1 := True;
                         TmpBool2 := True;
-                        inc(TmpRef.offset, taicpu(hp1).oper[0]^.ref^.offset);
+                        TmpRef.offset := TmpRef.offset * max(taicpu(hp1).oper[0]^.ref^.scalefactor, 1) +
+                          taicpu(hp1).oper[0]^.ref^.offset;
                         if taicpu(hp1).oper[0]^.ref^.scalefactor<>0 then
                           tmpref.scalefactor:=tmpref.scalefactor*taicpu(hp1).oper[0]^.ref^.scalefactor;
                         TmpRef.base := taicpu(hp1).oper[0]^.ref^.base;
@@ -9771,7 +9797,10 @@ unit aoptx86;
                  je        @lbl
                  mov       x, y
                @lbl:
-                 (x and y can be constants, registers or references)
+                 (x can be a constant, a register or a reference; y, the
+                 destination, only a register: the MOV becomes unconditional,
+                 and a store to memory the code did not write when x = y
+                 faults on read-only memory and races with another thread)
 
                Change to:
                  mov       x, y    (x and y will always be equal in the end)
@@ -9797,6 +9826,10 @@ unit aoptx86;
                    MatchOperand(taicpu(p).oper[0]^, taicpu(hp2).oper[1]^) and
                    MatchOperand(taicpu(p).oper[1]^, taicpu(hp2).oper[0]^)
                  )
+               ) and
+               (
+                 (taicpu(hp1).condition in [C_NE, C_NZ]) or
+                 (taicpu(hp2).oper[1]^.typ = top_reg)
                ) and
                GetNextInstruction(hp2, hp1_label) and
                (hp1_label.typ = ait_label) and
@@ -9840,8 +9873,11 @@ unit aoptx86;
              if not (cs_opt_size in current_settings.optimizerswitches) and
                MatchInstruction(hp2, A_CMP, A_TEST, [taicpu(p).opsize]) and
                MatchOperand(taicpu(p).oper[1]^, taicpu(hp2).oper[1]^) and
-               { The first operand of CMP instructions can only be a register or
-                 immediate anyway, so no need to check }
+               { The second CMP/TEST becomes unconditional: its second operand is
+                 already read by the first CMP, but its first operand can be a
+                 reference as well (e.g. "cmpl (%rsi),%edi"), which must not be
+                 accessed when the first comparison is true }
+               (taicpu(hp2).oper[0]^.typ <> top_ref) and
                GetNextInstruction(hp2, p_label) and
                (p_label.typ = ait_label) and
                (tai_label(p_label).labsym.getrefs = 1) and
@@ -15763,7 +15799,12 @@ unit aoptx86;
                   MatchOptype(Taicpu(hp1),top_const,top_reg) and
                   (Taicpu(hp1).oper[0]^.val=1)
                 ) or
-                ((Taicpu(hp1).opcode=A_INC) or (Taicpu(hp1).opcode=A_DEC))
+                (
+                  ((Taicpu(hp1).opcode=A_INC) or (Taicpu(hp1).opcode=A_DEC)) and
+                  { the instruction becomes unconditional, so it must not access memory:
+                    the access might be invalid or a store races with other threads }
+                  MatchOptype(Taicpu(hp1),top_reg)
+                )
               ) and
               GetNextInstruction(hp1,hp2) and
               FindLabel(TAsmLabel(symbol), hp2) then
@@ -15857,6 +15898,17 @@ unit aoptx86;
                          Taicpu(p).condition:=inverse_cond(Taicpu(p).condition);
                          Taicpu(p).loadreg(0,increg);
 
+                         { turn inc/dec into add/sub with the operand as second operand }
+                         if (Taicpu(hp1).opcode=A_INC) or (Taicpu(hp1).opcode=A_DEC) then
+                           begin
+                             if Taicpu(hp1).opcode=A_INC then
+                               Taicpu(hp1).opcode:=A_ADD
+                             else
+                               Taicpu(hp1).opcode:=A_SUB;
+                             Taicpu(hp1).ops:=2;
+                             Taicpu(hp1).loadoper(1,Taicpu(hp1).oper[0]^);
+                           end;
+
                          if getsubreg(Taicpu(hp1).oper[1]^.reg)<>R_SUBL then
                            begin
                              case getsubreg(Taicpu(hp1).oper[1]^.reg) of
@@ -15890,11 +15942,6 @@ unit aoptx86;
                          else
                            tmpreg := increg;
 
-                         if (Taicpu(hp1).opcode=A_INC) or (Taicpu(hp1).opcode=A_DEC) then
-                           begin
-                             Taicpu(hp1).ops:=2;
-                             Taicpu(hp1).loadoper(1,Taicpu(hp1).oper[0]^)
-                           end;
                          Taicpu(hp1).loadreg(0,tmpreg);
                          AllocRegBetween(tmpreg,p,hp1,UsedRegs);
 
@@ -17110,6 +17157,8 @@ unit aoptx86;
         MaskLength : Cardinal;
         MaskedBits : TCgInt;
         ActiveReg : TRegister;
+        AndSubReg, CmpSubReg, NewSubReg : TSubRegister;
+        NewOpSize : TOpSize;
       begin
         Result:=false;
 
@@ -17176,57 +17225,89 @@ unit aoptx86;
                       end
                     else if ((taicpu(p).oper[0]^.val=$ff) or (taicpu(p).oper[0]^.val=$ffff) or (taicpu(p).oper[0]^.val=$ffffffff)) and
                       MatchOpType(taicpu(hp1),top_const,top_reg) and
-                      (taicpu(p).oper[0]^.val>=taicpu(hp1).oper[0]^.val) and
-                      { the register is zero-extended, so a negative value never compares
-                        equal to it, but its truncation might (#42036, part 2) }
-                      (taicpu(hp1).oper[0]^.val>=0) and
-{$ifndef x86_64}
-                      (
-                        (taicpu(p).oper[0]^.val <> $ff) or 
-                        { Only EAX, ECX, EDX and EBX have 8-bit counterparts }
-                        (getsupreg(taicpu(hp1).oper[1]^.reg) in [RS_EAX, RS_ECX, RS_EDX, RS_EBX])
-                      ) and
-{$endif x86_64}
                       SuperRegistersEqual(taicpu(p).oper[1]^.reg,taicpu(hp1).oper[1]^.reg) then
                         { change
-                            and  $ff/$ff/$ffff, reg
+                            and  $ff/$ffff/$ffffffff, reg
                             cmp  val<=$ff/val<=$ffff/val<=$ffffffff, reg
                             dealloc reg
                           to
                             cmp  val<=$ff/val<=$ffff/val<=$ffffffff, resized reg
+                          or drop the redundant and if cmp already reads only bits
+                          preserved by the mask
                         }
                       begin
-                        TransferUsedRegs(TmpUsedRegs);
-                        UpdateUsedRegs(TmpUsedRegs, tai(p.Next));
-                        if not RegUsedAfterInstruction(taicpu(p).oper[1]^.reg, hp1, TmpUsedRegs) and
-                          { the sign flag of the smaller comparison is different if the
-                            highest bit of the smaller size is set, so the flags may only
-                            be read with an equality or unsigned condition (#42036, part 2) }
-                          FlagsReadOnlyUnsigned(p, hp1) then
+                        AndSubReg := getsubreg(taicpu(p).oper[1]^.reg);
+                        CmpSubReg := getsubreg(taicpu(hp1).oper[1]^.reg);
+                        if (AndSubReg in [R_SUBL, R_SUBW, R_SUBD{$ifdef x86_64}, R_SUBQ{$endif x86_64}]) and
+                          (CmpSubReg in [R_SUBL, R_SUBH, R_SUBW, R_SUBD{$ifdef x86_64}, R_SUBQ{$endif x86_64}]) then
                           begin
-                            DebugMsg(SPeepholeOptimization + 'AND/CMP -> CMP', p);
                             case taicpu(p).oper[0]^.val of
                               $ff:
                                 begin
-                                  setsubreg(taicpu(hp1).oper[1]^.reg, R_SUBL);
-                                  taicpu(hp1).opsize:=S_B;
+                                  NewSubReg := R_SUBL;
+                                  NewOpSize := S_B;
                                 end;
                               $ffff:
                                 begin
-                                  setsubreg(taicpu(hp1).oper[1]^.reg, R_SUBW);
-                                  taicpu(hp1).opsize:=S_W;
+                                  NewSubReg := R_SUBW;
+                                  NewOpSize := S_W;
                                 end;
                               $ffffffff:
                                 begin
-                                  setsubreg(taicpu(hp1).oper[1]^.reg, R_SUBD);
-                                  taicpu(hp1).opsize:=S_L;
+                                  NewSubReg := R_SUBD;
+                                  NewOpSize := S_L;
                                 end;
                               else
                                 Internalerror(2023030401);
                             end;
-                            RemoveCurrentP(p);
-                            Result := True;
-                            Exit;
+                            if CmpSubReg <= NewSubReg then
+                              begin
+                                { The cmp only reads bits preserved by the mask, so do not
+                                  widen cmp; just remove the redundant and if the register
+                                  is dead afterwards }
+                                TransferUsedRegs(TmpUsedRegs);
+                                UpdateUsedRegs(TmpUsedRegs, tai(p.Next));
+                                if not RegUsedAfterInstruction(taicpu(p).oper[1]^.reg, hp1, TmpUsedRegs) then
+                                  begin
+                                    DebugMsg(SPeepholeOptimization + 'AND/CMP -> CMP (redundant AND)', p);
+                                    RemoveCurrentP(p);
+                                    Result := True;
+                                    Exit;
+                                  end;
+                              end
+                            else if (CmpSubReg <> R_SUBH) and
+                              { All upper bits read by cmp must be cleared by the and }
+                              ((AndSubReg >= CmpSubReg){$ifdef x86_64} or (AndSubReg = R_SUBD){$endif x86_64}) and
+                              (taicpu(p).oper[0]^.val >= taicpu(hp1).oper[0]^.val) and
+                              { the register is zero-extended, so a negative value never compares
+                                equal to it, but its truncation might (#42036, part 2) }
+                              (taicpu(hp1).oper[0]^.val >= 0)
+{$ifndef x86_64}
+                              and
+                              (
+                                (NewSubReg <> R_SUBL) or
+                                { Only EAX, ECX, EDX and EBX have 8-bit counterparts }
+                                (getsupreg(taicpu(hp1).oper[1]^.reg) in [RS_EAX, RS_ECX, RS_EDX, RS_EBX])
+                              )
+{$endif x86_64}
+                              then
+                              begin
+                                TransferUsedRegs(TmpUsedRegs);
+                                UpdateUsedRegs(TmpUsedRegs, tai(p.Next));
+                                if not RegUsedAfterInstruction(taicpu(p).oper[1]^.reg, hp1, TmpUsedRegs) and
+                                  { the sign flag of the smaller comparison is different if the
+                                    highest bit of the smaller size is set, so the flags may only
+                                    be read with an equality or unsigned condition (#42036, part 2) }
+                                  FlagsReadOnlyUnsigned(p, hp1) then
+                                  begin
+                                    DebugMsg(SPeepholeOptimization + 'AND/CMP -> CMP', p);
+                                    setsubreg(taicpu(hp1).oper[1]^.reg, NewSubReg);
+                                    taicpu(hp1).opsize := NewOpSize;
+                                    RemoveCurrentP(p);
+                                    Result := True;
+                                    Exit;
+                                  end;
+                              end;
                           end;
                       end;
 
@@ -17443,8 +17524,12 @@ unit aoptx86;
                       end;
                   A_ADD,
                   A_AND,
+{$ifndef x86_64}
+                  { On x86_64, 32-bit BSF/BSR with a zero source does not write
+                    the destination and therefore does not clear the upper 32 bits }
                   A_BSF,
                   A_BSR,
+{$endif x86_64}
                   A_BTC,
                   A_BTR,
                   A_BTS,

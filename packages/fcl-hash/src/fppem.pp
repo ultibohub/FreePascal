@@ -43,6 +43,7 @@ const
 
 type
   TPrivateKeyType = (pktNone, pktPKCS8, pktRSA, pktEC);
+  TPemDERList = array of TBytes;
 
 function PemIsECDSA(const aStream : TStream; List: TStrings): Boolean;
 function PemIsECDSA(const FileName: String; List: TStrings): Boolean;
@@ -67,7 +68,14 @@ function PemLineIsBase64(const Line: string): boolean; // true if Line contains 
 function PemFindTags(List: TStrings; const BeginTag, EndTag: string; out StartIndex, EndIndex: integer): boolean;
 function PemExtractBetween(const PEM, BeginTag, EndTag: String): String;
 function PemToDER(const PEM, BeginTag, EndTag: String): TBytes; overload;
-procedure PemToDER(PEM: TBytes; const BeginTag, EndTag: String; out DER: TBytes); overload;
+procedure PemToDER(const PEM: TBytes; const BeginTag, EndTag: String; out DER: TBytes); overload;
+// Decoded contents of every complete BeginTag..EndTag block, in file order.
+// A block cut off by another BeginTag is skipped; raises EHashUtil on a non-base64 line in a block.
+function PemToDERList(const PEM, BeginTag, EndTag: String): TPemDERList;
+// DER of every CERTIFICATE block in PEM, in file order.
+function PemLoadCertificates(const PEM: String): TPemDERList;
+// DER of every CERTIFICATE block in the PEM file aFileName, in file order.
+function PemLoadCertificatesFromFile(const aFileName: String): TPemDERList;
 
 procedure ASNParsePemSection(const PEM: TBytes; List: TStrings; const BeginTag, EndTag: String);
 procedure ASNParsePemSection(const PEM: String; List: TStrings; const BeginTag, EndTag: String);
@@ -78,6 +86,7 @@ resourcestring
   SErrNotECPrivateKey = 'Not an SEC1 P-256 EC private key with a public key';
   SErrECPrivateKeyLength = 'Wrong EC private key length, got %d, expected %d';
   SErrECKeyMismatch = 'EC public key does not belong to the private key';
+  SErrECPrivateKeyRange = 'EC private key is not in the range 1 to n-1';
   SErrECPublicKey = 'Invalid EC public key';
   SErrPemLine = 'PEM line %d is not base64';
 
@@ -135,14 +144,18 @@ begin
     Raise EHashUtil.CreateFmt(SErrECPrivateKeyLength,[Length(SPrivateKey),SizeOf(TPrivateKey)]);
   BytesToVar(SPrivateKey,Privatekey,SizeOf(Privatekey));
   FillChar(SPrivateKey[0],Length(SPrivateKey),0);
-  // Compressed (02/03 x) or uncompressed (04 x y) public key; raises EHashUtil for a point not on the curve
-  EccPublicKeyFromHexa(PublicKey, List.Strings[6]);
-  EccPublicKeyFromPrivateKey(Derived, PrivateKey);
-  if not ConstantTimeEqual(@Derived, @PublicKey, SizeOf(PublicKey)) then
-    begin
+  try
+    if not EccPrivateKeyValid(PrivateKey) then
+      Raise EHashUtil.Create(SErrECPrivateKeyRange);
+    // Compressed (02/03 x) or uncompressed (04 x y) public key; raises EHashUtil for a point not on the curve
+    EccPublicKeyFromHexa(PublicKey, List.Strings[6]);
+    EccPublicKeyFromPrivateKey(Derived, PrivateKey);
+    if not ConstantTimeEqual(@Derived, @PublicKey, SizeOf(PublicKey)) then
+      Raise EHashUtil.Create(SErrECKeyMismatch);
+  except
     FillChar(PrivateKey,SizeOf(PrivateKey),0);
-    Raise EHashUtil.Create(SErrECKeyMismatch);
-    end;
+    raise;
+  end;
   if not EccExportX963(PublicKey, @Uncompressed, SizeOf(Uncompressed)) then
     Raise EHashUtil.Create(SErrECPublicKey);
   PublicKeyX64:=base64URL.Encode(BytesFromVar(@Uncompressed[1],ECC_BYTES),False);
@@ -312,16 +325,16 @@ end;
 function PemLineIsTag(const Line, Tag: string): boolean;
 var
   LineLen, TagLen: SizeInt;
-  p: Integer;
-  LineP, TagP: PChar;
+  LineP, LastP, TagP: PChar;
 begin
   Result:=false;
   LineLen:=length(Line);
   TagLen:=length(Tag);
   if LineLen<TagLen then exit;
   LineP:=PChar(Line);
+  LastP:=LineP+(LineLen-TagLen);
   TagP:=PChar(Tag);
-  for p:=0 to LineLen-TagLen do
+  while LineP<=LastP do
   begin
     if CompareMem(LineP,TagP,TagLen) then
     begin
@@ -424,9 +437,72 @@ begin
   end;
 end;
 
-procedure PemToDER(PEM: TBytes; const BeginTag, EndTag: String; out DER: TBytes);
+procedure PemToDER(const PEM: TBytes; const BeginTag, EndTag: String; out DER: TBytes);
 begin
   DER:=PemToDER(GetRawStringFromBytes(PEM),BeginTag,EndTag);
+end;
+
+function PemToDERList(const PEM, BeginTag, EndTag: String): TPemDERList;
+var
+  sl: TStringList;
+  Line, TxtBase64: AnsiString;
+  InBlock: Boolean;
+  i, Count: Integer;
+begin
+  Result:=[];
+  Count:=0;
+  InBlock:=False;
+  TxtBase64:='';
+  sl:=TStringList.Create;
+  try
+    sl.Text:=PEM;
+    for i:=0 to sl.Count-1 do
+    begin
+      Line:=sl[i];
+      if PemLineIsTag(Line,BeginTag) then
+      begin
+        InBlock:=True;
+        TxtBase64:='';
+      end
+      else if InBlock and PemLineIsTag(Line,EndTag) then
+      begin
+        InBlock:=False;
+        SetLength(Result,Count+1);
+        Result[Count]:={$ifdef FPC_DOTTEDUNITS}Fcl.{$ENDIF}basenenc.Base64.Decode(TxtBase64,True);
+        inc(Count);
+      end
+      else if InBlock then
+      begin
+        if not PemLineIsBase64(Line) then
+          raise EHashUtil.CreateFmt(SErrPemLine,[i+1]);
+        TxtBase64:=TxtBase64+Line;
+      end;
+    end;
+  finally
+    sl.Free;
+  end;
+end;
+
+function PemLoadCertificates(const PEM: String): TPemDERList;
+begin
+  Result:=PemToDERList(PEM,_BEGIN_CERTIFICATE,_END_CERTIFICATE);
+end;
+
+function PemLoadCertificatesFromFile(const aFileName: String): TPemDERList;
+var
+  F: TFileStream;
+  S: AnsiString;
+begin
+  S:='';
+  F:=TFileStream.Create(aFileName,fmOpenRead or fmShareDenyWrite);
+  try
+    SetLength(S,F.Size);
+    if Length(S)>0 then
+      F.ReadBuffer(S[1],Length(S));
+  finally
+    F.Free;
+  end;
+  Result:=PemLoadCertificates(S);
 end;
 
 procedure ASNParsePemSection(const PEM: TBytes; List: TStrings; const BeginTag, EndTag: String);

@@ -605,6 +605,10 @@ const
           hp:=taddnode(left).left;
           taddnode(left).left:=taddnode(left).right;
           taddnode(left).right:=right;
+          if nf_is_currency in flags then
+            include(left.flags,nf_is_currency)
+          else
+            exclude(left.flags,nf_is_currency);
           left.resultdef:=nil;
           do_typecheckpass(left);
           hp2:=left.simplify(forinline);
@@ -635,6 +639,10 @@ const
 
           taddnode(right).right:=taddnode(right).left;
           taddnode(right).left:=left;
+          if nf_is_currency in flags then
+            include(right.flags,nf_is_currency)
+          else
+            exclude(right.flags,nf_is_currency);
 
           right.resultdef:=nil;
           do_typecheckpass(right);
@@ -1290,7 +1298,7 @@ const
                             Internalerror(2020060801);
                         end;
                       end
-                    else if (trealconstnode(left).value_real=1) and (nodetype=muln) then
+                    else if (trealconstnode(left).value_real=1) and (nodetype=muln) and not(nf_is_currency in left.flags) then
                       begin
                         result:=right.getcopy;
                         exit;
@@ -1299,6 +1307,8 @@ const
                       (node_complexity(right)<=1) then
                       begin
                         result:=caddnode.create_internal(addn,right.getcopy,right.getcopy);
+                        if nf_is_currency in flags then
+                          include(result.flags,nf_is_currency);
                         exit;
                       end;
                   end
@@ -1323,7 +1333,7 @@ const
                             Internalerror(2020060802);
                         end;
                       end
-                    else if (trealconstnode(right).value_real=1) and (nodetype in [muln,slashn]) then
+                    else if (trealconstnode(right).value_real=1) and (nodetype in [muln,slashn]) and not(nf_is_currency in right.flags) then
                       begin
                         result:=left.getcopy;
                         exit;
@@ -1332,6 +1342,8 @@ const
                       (node_complexity(left)<=1) then
                       begin
                         result:=caddnode.create_internal(addn,left.getcopy,left.getcopy);
+                        if nf_is_currency in flags then
+                          include(result.flags,nf_is_currency);
                         exit;
                       end;
                   end
@@ -4548,7 +4560,10 @@ const
         if is_32to64typeconv(left) then
           begin
             leftoriginallysigned:=is_signed(ttypeconvnode(left).left.resultdef);
-            if ((is_32bitordconst(right,canbesignedconst, canbeunsignedconst) and
+            { a Currency product is signed: an unsigned widening would make it
+              a QWord }
+            if (leftoriginallysigned or not is_currency(resultdef)) and
+               ((is_32bitordconst(right,canbesignedconst, canbeunsignedconst) and
                  ((leftoriginallysigned and canbesignedconst) or
                   (not leftoriginallysigned and canbeunsignedconst))) or
                 (is_32to64typeconv(right) and
@@ -4733,6 +4748,7 @@ const
 
         { can we use a shift instead of a mul? }
         if not (cs_check_overflow in current_settings.localswitches) and
+           not is_currency(resultdef) and
            (right.nodetype = ordconstn) and
            ispowerof2(tordconstnode(right).value,power) then
           begin
@@ -4794,6 +4810,10 @@ const
             result := ccallnode.createintern(procname,right);
             right := nil;
           end;
+        { the call takes the multiplication's place: a Currency product
+          stays marked as scaled for the expression around it }
+        if nf_is_currency in flags then
+          include(result.flags,nf_is_currency);
       end;
 
 
