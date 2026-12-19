@@ -187,8 +187,7 @@ interface
 
           { current macro nesting depth }
           macro_nesting_depth,
-          comment_level,
-          yylexcount     : longint;
+          comment_level  : longint;
           ignoredirectives : TFPHashList; { ignore directives, used to give warnings only once }
           preprocstack   : tpreprocstack;
           replaystack    : treplaystack;
@@ -292,6 +291,8 @@ interface
           procedure skipcomment(read_first_char:boolean);
           procedure skipdelphicomment;
           procedure skipoldtpcomment(read_first_char:boolean);
+          { scans one token from the input; returns true if only a macro substitution or comment was read }
+          function  scantoken:boolean;
           procedure readtoken(allowrecordtoken:boolean);
           function  readpreproc:ttoken;
           function  readpreprocint(var value:int64;const place:string):boolean;
@@ -1149,7 +1150,7 @@ type
     constructor create_uint(v: qword);
     constructor create_bool(b: boolean);
     constructor create_str(const s: string);
-    constructor create_set(ns: tdynset);
+    constructor create_set(const ns: tdynset);
     constructor create_real(r: bestreal);
     class function try_parse_number(const s:string):texprvalue; static;
     class function try_parse_real(const s:string):texprvalue; static;
@@ -1220,7 +1221,7 @@ type
           end;
         constset:
           begin
-            tdynset(value.valueptr):=DynSetCopy(tdynset(c.value.valueptr));
+            tdynset(value.valueptr):=tdynset(c.value.valueptr);
           end;
         constguid:
           begin
@@ -1289,11 +1290,11 @@ type
       def:=strdef;
     end;
 
-  constructor texprvalue.create_set(ns: tdynset);
+  constructor texprvalue.create_set(const ns: tdynset);
     begin
       fillchar(value,sizeof(value),#0);
       consttyp:=constset;
-      tdynset(value.valueptr):=DynSetCopy(ns);
+      tdynset(value.valueptr):=ns;
       def:=setdef;
     end;
 
@@ -1372,9 +1373,9 @@ type
             end
           else
           if value.valueord.signed then
-            result:=texprvalue.create_bool(DynSetIn(tdynset(v.value.valueptr), value.valueord.svalue))
+            result:=texprvalue.create_bool(value.valueord.svalue in tdynset(v.value.valueptr))
           else
-            result:=texprvalue.create_bool(DynSetIn(tdynset(v.value.valueptr), value.valueord.uvalue));
+            result:=texprvalue.create_bool(value.valueord.uvalue in tdynset(v.value.valueptr));
         end;
         _OP_NOT:
         begin
@@ -1630,7 +1631,7 @@ type
 
   function texprvalue.asSet: tdynset;
     begin
-      result:=DynSetCopy(tdynset(value.valueptr));
+      result:=tdynset(value.valueptr);
     end;
 
   function texprvalue.asStr: String;
@@ -1649,7 +1650,7 @@ type
           begin
             result:=',';
             for b:=0 to 255 do
-              if DynSetIn(tdynset(value.valueptr), b) then
+              if b in tdynset(value.valueptr) then
                 result:=result+tostr(b)+',';
           end;
         { error values }
@@ -1672,7 +1673,7 @@ type
         constreal :
           dispose(pbestreal(value.valueptr));
         constset :
-          tdynset(value.valueptr):=nil;
+          tdynset(value.valueptr).Clear; { Or Finalize(). }
         constguid :
           dispose(pguid(value.valueptr));
         constnil,
@@ -2477,7 +2478,7 @@ type
            else if current_scanner.preproc_token = _LECKKLAMMER then
              begin
                preproc_consume(_LECKKLAMMER);
-               ns:=nil;
+               ns:=TDynSet.Empty;
                read_next:=false;
                while (current_scanner.preproc_token in [_ID,_INTCONST]) or read_next do
                begin
@@ -2492,13 +2493,13 @@ type
                      break;
                    end;
                  { reject duplicate enums in the set }
-                 if DynSetIn(ns, exprvalue.asInt) then
+                 if exprvalue.asInt in ns then
                    begin
                      Message1(sym_e_duplicate_id,current_scanner.preproc_pattern);
                      result:=texprvalue.create_error;
                      break;
                    end;
-                 DynSetInclude(ns,exprvalue.asInt);
+                 ns.Include(exprvalue.asInt);
                  if current_scanner.preproc_token = _COMMA then
                    begin
                      preproc_consume(_COMMA);
@@ -3159,7 +3160,6 @@ type
         preprocstack:=nil;
         replaystack:=nil;
         comment_level:=0;
-        yylexcount:=0;
         block_type:=bt_general;
         line_no:=0;
         lastlinepos:=0;
@@ -3823,11 +3823,12 @@ type
           _INTCONST,
           _REALNUMBER :
             begin
-              { pexpr.pas messes with pattern in case of negative integer consts,
-                see around line 2562 the comment of JM; remove the - before recording it
+              { pexpr.pas messes with pattern in case of negative integer and
+                real consts, see around line 2562 the comment of JM; remove the -
+                before recording it
                                                      (FK)
               }
-              if (token=_INTCONST) and (pattern[1]='-') then
+              if (token in [_INTCONST,_REALNUMBER]) and (pattern[1]='-') then
                 delete(pattern,1,1);
               recordtokenbuf.write(pattern[0],1);
               recordtokenbuf.write(pattern[1],length(pattern));
@@ -5567,7 +5568,7 @@ type
 
     procedure tscannerfile.postprocessutf8multiline(len,quote_pos,quote_count : integer);
     var
-      malformed : boolean;
+      malformed, inconsistent : boolean;
       start, i,stripcol,col,newlen : integer;
       crlf : boolean;
       tmp : tcompilerwidestring;
@@ -5575,6 +5576,7 @@ type
     begin
       stripcol:=quote_pos;
       malformed:=false;
+      inconsistent:=false;
       newlen:=0;
       col:=0;
       start:=1;
@@ -5586,21 +5588,22 @@ type
         le_source :
           begin
           inc(start);
-          if (getcharwidestring(patternw,1)=13) and (getcharwidestring(patternw,start)=10) then
+          if (getcharwidestring(patternw,0)=13) and (getcharwidestring(patternw,start-1)=10) then
             inc(start);
           end;
         le_platform : inc(start,length(target_info.newline));
       end;
       { we don't need the last added quotes }
       dec(len,quote_count-1);
+      { positions are 1-based, getcharwidestring is 0-based }
       for I:=Start to len do
         begin
-        ch:=getcharwidestring(patternw,i);
+        ch:=getcharwidestring(patternw,i-1);
         inc(col);
         if (col>stripcol) or (ch=10) or (ch=13) then
           begin
           inc(newlen);
-          concatwidestringchar(patternw,ch);
+          concatwidestringchar(tmp,ch);
           end
         else
           begin
@@ -5615,13 +5618,24 @@ type
                       tostr(multiline_start_line),
                       tostr(multiline_start_column));
               end;
+            end
+          { compare with the indentation of the closing quotes }
+          else if (len-stripcol+col>=1) and (ch<>getcharwidestring(patternw,len-stripcol+col-1)) and not inconsistent then
+            begin
+            inconsistent:=true;
+            message2(scan_e_inconsistent_multiline_string_indent,
+                    tostr(multiline_start_line),
+                    tostr(multiline_start_column));
             end;
           end;
         if (ch=10) or (ch=13) then
           col:=0;
         end;
       // remove last CR/LF
-      ch:=getcharwidestring(tmp,newlen);
+      if newlen>0 then
+        ch:=getcharwidestring(tmp,newlen-1)
+      else
+        ch:=0;
       if (ch=10) or (ch=13) then
         begin
         Case current_settings.lineendingtype of
@@ -5630,9 +5644,9 @@ type
           le_platform : dec(newlen,length(target_info.newline));
           le_source :
             begin
-            crlf:=getcharwidestring(tmp,newlen)=10;
+            crlf:=getcharwidestring(tmp,newlen-1)=10;
             dec(newlen);
-            if crlf and (newLen>0) and (getcharwidestring(tmp,newlen)=13) then
+            if crlf and (newLen>0) and (getcharwidestring(tmp,newlen-1)=13) then
               dec(newlen);
             end;
         end;
@@ -5645,14 +5659,15 @@ type
     procedure tscannerfile.postprocessmultiline(len,quote_pos,quote_count : integer);
 
     var
-      malformed : boolean;
+      malformed, inconsistent : boolean;
       start, i,stripcol,col,newlen : integer;
       crlf : boolean;
-      tmp : ansistring;
+      tmp, indent : ansistring;
       ch : ansichar;
     begin
       stripcol:=quote_pos;
       malformed:=false;
+      inconsistent:=false;
       newlen:=0;
       setlength(tmp,len-quote_count+1);
       col:=0;
@@ -5671,6 +5686,8 @@ type
       end;
       { we don't need the last added quotes }
       dec(len,quote_count-1);
+      { indentation of the closing quotes }
+      indent:=copy(cstringpattern,len-stripcol+1,stripcol);
       for I:=Start to len do
         begin
         ch:=cstringpattern[i];
@@ -5693,13 +5710,20 @@ type
                       tostr(multiline_start_line),
                       tostr(multiline_start_column));
               end;
+            end
+          else if (col<=length(indent)) and (ch<>indent[col]) and not inconsistent then
+            begin
+            inconsistent:=true;
+            message2(scan_e_inconsistent_multiline_string_indent,
+                    tostr(multiline_start_line),
+                    tostr(multiline_start_column));
             end;
           end;
         if ch in [#10,#13] then
           col:=0;
         end;
       // remove last CR/LF
-      if tmp[newlen] in [#10,#13] then
+      if (newlen>0) and (tmp[newlen] in [#10,#13]) then
         begin
         Case current_settings.lineendingtype of
           le_cr,le_lf : dec(newlen);
@@ -5726,12 +5750,12 @@ type
        tQuoteStyle = (qsNone,qsBacktick,qsMultiQuote);
 
     var
-      trimcount,m,code,len,quote_count,init_quote_count,whitespace_count,quote_col : integer;
+      trimcount,m,code,len,quote_count,init_quote_count,whitespace_count,quote_col,text_lines : integer;
       style : tQuoteStyle;
       iswidestring : boolean;
       asciinr : string[33];
       last_c : char;
-      whitespace_only, had_newline, first_multiline, backtick : boolean;
+      whitespace_only, had_newline, first_multiline, backtick, quotes_only : boolean;
       d : cardinal;
       w : word;
 
@@ -5743,6 +5767,9 @@ type
       quote_col:=0;
       whitespace_count:=0;
       init_quote_count:=0;
+      text_lines:=0;
+      { true as long as the constant consists of quotes only: a multi-line string opener }
+      quotes_only:=(c='''');
       had_newline:=false;
       first_multiline:=false;
       had_multiline_string:=false;
@@ -5794,6 +5821,7 @@ type
         case c of
           '#' :
             begin
+              quotes_only:=false;
               readchar; { read # }
               case c of
                 '$':
@@ -5884,7 +5912,18 @@ type
                 begin
                   in_multiline_string:=(c='`');
                   if in_multiline_string then
-                    backtick:=true
+                    begin
+                      { the backtick part might follow e.g. #$41 }
+                      if style<>qsBacktick then
+                        begin
+                          if not (m_multiline_strings in current_settings.modeswitches) then
+                            Illegal_Char(c);
+                          multiline_start_line:=current_filepos.line;
+                          multiline_start_column:=current_filepos.column;
+                        end;
+                      backtick:=true;
+                      style:=qsBacktick;
+                    end
                   else
                     style:=qsNone;
                   first_multiline:=in_multiline_string and (last_c in [#0,#32,#61]);
@@ -5892,6 +5931,17 @@ type
               repeat
                 readchar;
                 quote_label:
+                  if c<>'''' then
+                    begin
+                      if (style=qsMultiQuote) and in_multiline_string and (quote_count>0) then
+                        begin
+                          { a run of quotes shorter than the closing quotes is text }
+                          whitespace_only:=false;
+                          quote_count:=0;
+                        end;
+                      if not in_multiline_string and not (c in [#10,#13]) then
+                        quotes_only:=false;
+                    end;
                   case c of
                     #26 :
                       end_of_file;
@@ -5926,7 +5976,7 @@ type
                             Message2(scan_f_unterminated_multiline_string,
                                      tostr(multiline_start_line),
                                      tostr(multiline_start_column))
-                          else if (not backtick)
+                          else if (not backtick) and quotes_only
                                    and ((quote_count>2) and ((quote_count mod 2)=1))
                                    and (m_multiline_strings in current_settings.modeswitches) then
                             begin
@@ -5948,7 +5998,9 @@ type
                             end
                           else
                             Message(scan_f_string_exceeds_line);
-                        end;
+                        end
+                      else if style=qsMultiQuote then
+                        inc(text_lines);
                       end;
                     '''' :
                       begin
@@ -5962,10 +6014,22 @@ type
                             break;
                         end
                       else if not backtick then
-                        if whitespace_only and (quote_count=init_quote_count) then
+                        if quote_count=init_quote_count then
                           begin
-                          in_multiline_string:=false;
                           quote_col:=whitespace_count;
+                          if not whitespace_only then
+                            begin
+                            Message2(scan_e_text_before_multiline_string_end,
+                                     tostr(multiline_start_line),
+                                     tostr(multiline_start_column));
+                            { no indentation to check against }
+                            quote_col:=0;
+                            end
+                          else if text_lines=0 then
+                            Message2(scan_e_empty_multiline_string,
+                                     tostr(multiline_start_line),
+                                     tostr(multiline_start_column));
+                          in_multiline_string:=false;
                           readchar;
                           break;
                           end;
@@ -5977,7 +6041,9 @@ type
                           if c<>'`' then
                            break;
                         whitespace_only:=false;
-                        end;
+                        end
+                      else if in_multiline_string then
+                        whitespace_only:=false;
                     else
                       whitespace_only:=false;
                       quote_count:=0;
@@ -6174,6 +6240,7 @@ type
             end;
           '^' :
             begin
+              quotes_only:=false;
               readchar;
               c:=upcase(c);
               if c<#64 then
@@ -6204,7 +6271,7 @@ type
         begin
           if had_multiline_string and not backtick then
             begin
-            postprocessutf8multiline(len,quote_col,init_quote_count);
+            postprocessutf8multiline(patternw.len,quote_col,init_quote_count);
             end;
           if patternw.len=1 then
             token:=_CWCHAR
@@ -6236,17 +6303,7 @@ type
 ****************************************************************************}
 
     procedure tscannerfile.readtoken(allowrecordtoken:boolean);
-      var
-        low,high,mid : longint;
-        mac     : tmacro;
-        firstdigitread: boolean;
-        had_newline,first_multiline : boolean;
-        trimcount : word;
-       label
-         exit_label;
       begin
-        had_newline:=false;
-        first_multiline:=false;
         flushpendingswitchesstate;
 
         { record tokens? }
@@ -6256,17 +6313,31 @@ type
 
         { replay tokens? }
         if assigned(replaytokenbuf) then
-          begin
-            replaytoken;
-            goto exit_label;
-          end;
-
+          replaytoken
       { was there already a token read, then return that token }
-        if nexttoken<>NOTOKEN then
-         begin
-           setnexttoken;
-           goto exit_label;
-         end;
+        else if nexttoken<>NOTOKEN then
+          setnexttoken
+        else
+          while scantoken do
+            flushpendingswitchesstate;
+        lasttoken:=token;
+      end;
+
+
+    function tscannerfile.scantoken:boolean;
+      var
+        low,high,mid : longint;
+        mac     : tmacro;
+        firstdigitread: boolean;
+        had_newline,first_multiline : boolean;
+        trimcount : word;
+        lmacrolevel : longint;
+       label
+         exit_label;
+      begin
+        result:=false;
+        had_newline:=false;
+        first_multiline:=false;
 
       { Skip all spaces and comments }
         repeat
@@ -6304,6 +6375,8 @@ type
       { Check first for a identifier/keyword, this is 20+% faster (PFV) }
         if c in ['A'..'Z','a'..'z','_'] then
          begin
+           { macro level of the buffer the identifier starts in }
+           lmacrolevel:=inputfile.macro_level;
            readstring;
            token:=_ID;
            idtoken:=_ID;
@@ -6341,28 +6414,16 @@ type
                  mac:=tmacro(search_macro(pattern));
                  if assigned(mac) and (not mac.is_compiler_var) and mac.is_c_macro then
                   begin
-                    if (yylexcount<max_macro_nesting) and (macro_nesting_depth<max_macro_nesting) then
+                    if (lmacrolevel<max_macro_nesting) and (macro_nesting_depth<max_macro_nesting) then
                      begin
                        mac.is_used:=true;
-                       inc(yylexcount);
                        substitutemacro(pattern,pchar(mac.buftext),mac.buflen,
                          mac.fileinfo.line,mac.fileinfo.fileindex,false);
+                       inputfile.macro_level:=lmacrolevel+1;
                        { handle empty macros }
                        if c=#0 then
-                         begin
-                           reload;
-                           { avoid macro nesting error in case of
-                             a sequence of empty macros, see #38802 }
-                           dec(yylexcount);
-                           readtoken(false);
-                         end
-                       else
-                         begin
-                           readtoken(false);
-                           { that's all folks }
-                           dec(yylexcount);
-                         end;
-                       exit;
+                         reload;
+                       exit(true);
                      end
                     else
                      Message(scan_w_macro_too_deep);
@@ -6529,8 +6590,7 @@ type
                    '*' :
                      begin
                        skipoldtpcomment(true);
-                       readtoken(false);
-                       exit;
+                       exit(true);
                      end;
                    '.' :
                      begin
@@ -6621,8 +6681,7 @@ type
                    '/' :
                      begin
                        skipdelphicomment;
-                       readtoken(false);
-                       exit;
+                       exit(true);
                      end;
                  end;
                  token:=_SLASH;
@@ -6778,7 +6837,6 @@ type
            end;
         end;
 exit_label:
-        lasttoken:=token;
       end;
 
 
