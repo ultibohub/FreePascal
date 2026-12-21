@@ -2,9 +2,9 @@
 
 ## Ultibo Edition
 
-This repository contains the Ultibo Edition of the Free Pascal compiler which is currently based on FreePascal 3.2.2 (3.3.1).
+This repository contains the Ultibo Edition of the Free Pascal compiler which is currently based on FreePascal 3.2.4 (3.3.1).
 
-You can choose from either the [Stable](https://github.com/ultibohub/FreePascal/tree/ultibo-3.2.2), [Fixes](https://github.com/ultibohub/FreePascal/tree/ultibo-3.2) or [Main](https://github.com/ultibohub/FreePascal/tree/ultibo) branches.
+You can choose from either the [Stable](https://github.com/ultibohub/FreePascal/tree/ultibo-3.2.4), [Fixes](https://github.com/ultibohub/FreePascal/tree/ultibo-3.2) or [Main](https://github.com/ultibohub/FreePascal/tree/ultibo) branches.
 
 In addition to this repository the [Ultibo core](https://github.com/ultibohub/Core) RTL is also required in order to build the sources.
 
