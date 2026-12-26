@@ -15,7 +15,6 @@
 
 {$mode objfpc}
 {$inline on}
-{$implicitexceptions off}
 
 {$IFNDEF FPC_DOTTEDUNITS}
 unit cwstring;
@@ -121,9 +120,41 @@ begin
   DefColl:=col;
 end;
 
-function GetConverter(cp: TSystemCodePage): PUConverter;
+{ ICU knows many code pages by the number alone, some of them only after
+  "windows-", and others only by their name }
+function OpenCodePage(cp: TSystemCodePage): PUConverter;
 var
   s: ansistring;
+begin
+  Str(cp, s);
+  Result:=OpenConverter('cp' + s);
+  if Result = nil then
+    Result:=OpenConverter('windows-' + s);
+  if Result = nil then
+    case cp of
+      1361:
+        Result:=OpenConverter('johab');
+      28591..28606:
+        begin
+          Str(cp - 28590, s);
+          Result:=OpenConverter('iso-8859-' + s);
+        end;
+      50220:
+        Result:=OpenConverter('iso-2022-jp');
+      50225:
+        Result:=OpenConverter('iso-2022-kr');
+      20932, 51932:
+        Result:=OpenConverter('euc-jp');
+      51936:
+        Result:=OpenConverter('euc-cn');
+      51949:
+        Result:=OpenConverter('euc-kr');
+      52936:
+        Result:=OpenConverter('hz-gb-2312');
+    end;
+end;
+
+function GetConverter(cp: TSystemCodePage): PUConverter;
 begin
   if hlibICU = 0 then begin
     Result:=nil;
@@ -134,8 +165,9 @@ begin
     Result:=DefConv
   else begin
     if cp <> LastCP then begin
-      Str(cp, s);
-      LastConv:=OpenConverter('cp' + s);
+      if LastConv <> nil then
+        ucnv_close(LastConv);
+      LastConv:=OpenCodePage(cp);
       LastCP:=cp;
     end;
     Result:=LastConv;
@@ -361,24 +393,28 @@ function AnsiStrLower(Str: PAnsiChar): PAnsiChar;
 var
   s, res: ansistring;
 begin
+  Result:=Str;
+  if Str = nil then
+    exit;
   s:=Str;
   res:=LowerAnsiString(s);
   if Length(res) > Length(s) then
     SetLength(res, Length(s));
-  Move(PAnsiChar(res)^, Str, Length(res) + 1);
-  Result:=Str;
+  Move(PAnsiChar(res)^, Str^, Length(res) + 1);
 end;
 
 function AnsiStrUpper(Str: PAnsiChar): PAnsiChar;
 var
   s, res: ansistring;
 begin
+  Result:=Str;
+  if Str = nil then
+    exit;
   s:=Str;
   res:=UpperAnsiString(s);
   if Length(res) > Length(s) then
     SetLength(res, Length(s));
-  Move(PAnsiChar(res)^, Str, Length(res) + 1);
-  Result:=Str;
+  Move(PAnsiChar(res)^, Str^, Length(res) + 1);
 end;
 
 function CodePointLength(const Str: PAnsiChar; MaxLookAead: PtrInt): Ptrint;

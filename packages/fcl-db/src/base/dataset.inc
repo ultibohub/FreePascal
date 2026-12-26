@@ -704,6 +704,29 @@ begin
   // empty stub
 end;
 
+procedure TDataSet.GetDetailDataSets(List: TList);
+
+var
+  i, j: Integer;
+  lSource: TDataSource;
+  lDetail: TDataSet;
+
+begin
+  List.Clear;
+  for i:=MyDataSourceCount-1 downto 0 do
+    begin
+    lSource:=MyDataSources[i];
+    for j:=lSource.DataLinkCount-1 downto 0 do
+      if lSource.DataLink[j] is TDetailDataLink then
+        begin
+        lDetail:=TDetailDataLink(lSource.DataLink[j]).DetailDataSet;
+        // A nested dataset belongs to its DataSetField
+        if Assigned(lDetail) and (lDetail.DataSetField=nil) then
+          List.Add(lDetail);
+        end;
+    end;
+end;
+
 function TDataSet.GetFieldData(Field: TField; Buffer: Pointer): Boolean;
 
 begin
@@ -760,19 +783,43 @@ begin
     if Field.DataSize <= dsMaxStringSize then
       begin
       Result := GetfieldData(Field, @AStatBuffer);
-      if Result then DataConvert(Field,@AStatBuffer,Buffer,False);
+      if Result and Assigned(Buffer) then DataConvert(Field,@AStatBuffer,Buffer,False);
       end
     else
       begin
       GetMem(ADynBuffer,Field.DataSize);
       try
         Result := GetfieldData(Field, ADynBuffer);
-        if Result then DataConvert(Field,ADynBuffer,Buffer,False);
+        if Result and Assigned(Buffer) then DataConvert(Field,ADynBuffer,Buffer,False);
       finally
         FreeMem(ADynBuffer);
         end;
       end;
     end;
+end;
+
+function TDataSet.GetFieldData(Field: TField; var Buffer: TValueBuffer): Boolean;
+
+begin
+  Result:=GetFieldData(Field,Pointer(Buffer));
+end;
+
+function TDataSet.GetFieldData(Field: TField; var Buffer: TValueBuffer; NativeFormat: Boolean): Boolean;
+
+begin
+  Result:=GetFieldData(Field,Pointer(Buffer),NativeFormat);
+end;
+
+procedure TDataSet.SetFieldData(Field: TField; Buffer: TValueBuffer);
+
+begin
+  SetFieldData(Field,Pointer(Buffer));
+end;
+
+procedure TDataSet.SetFieldData(Field: TField; Buffer: TValueBuffer; NativeFormat: Boolean);
+
+begin
+  SetFieldData(Field,Pointer(Buffer),NativeFormat);
 end;
 
 Function DateTimeRecToDateTime(DT: TFieldType; Data: TDateTimeRec): TDateTime;
@@ -831,7 +878,7 @@ Var
   ADynBuffer : PAnsiChar;
 
 begin
-  if NativeFormat then
+  if NativeFormat or not Assigned(Buffer) then
     SetFieldData(Field, Buffer)
   else
     begin
@@ -1071,15 +1118,22 @@ var i : integer;
 begin
   ValuesSize:=Length(Values);
   if ValuesSize>FieldCount then DatabaseError(STooManyFields,self);
-  if DoAppend then
-    Append
-  else
-    Insert;
-
-  for i := 0 to ValuesSize-1 do
-    Fields[i].AssignValue(Values[i]);
-  Post;
-
+  // A record that is still being edited is posted first, so after this only the new record can be in insert state
+  if State in dsEditModes then
+    CheckBrowseMode;
+  try
+    if DoAppend then
+      Append
+    else
+      Insert;
+    for i := 0 to ValuesSize-1 do
+      Fields[i].AssignValue(Values[i]);
+    Post;
+  except
+    if State = dsInsert then
+      AbandonRecord;
+    raise;
+  end;
 end;
 
 // Adds to aDefs a field definition for aField named aName, with child definitions for its child fields.
@@ -1090,9 +1144,13 @@ var
   lObject: TObjectField;
 
 begin
-  lSize:=aField.Size;
   if aField is TArrayField then
-    lSize:=TArrayField(aField).FieldCount;
+    lSize:=TArrayField(aField).FieldCount
+  else if aField is TADTField then
+    // Size is the number of its child fields
+    lSize:=aField.FSize
+  else
+    lSize:=aField.Size;
   Result:=aDefs.FieldDefClass.Create(aDefs,aName,aField.DataType,lSize,aField.Required,aDefs.Count+1);
   with Result do
     begin
@@ -1712,6 +1770,30 @@ begin
   Result:=False
 end;
 
+procedure TDataSet.AbandonRecord;
+
+begin
+  UpdateCursorPos;
+  InternalCancel;
+  FreeFieldBuffers;
+  // A unidirectional dataset holds one record, so its count does not tell that it is empty
+  if (State = dsInsert) and (FRecordCount = 1) and not IsUniDirectional then
+    begin
+    FEOF := true;
+    FBOF := true;
+    FRecordCount := 0;
+    InitRecord(ActiveBuffer);
+    SetState(dsBrowse);
+    DataEvent(deDatasetChange,0);
+    end
+  else
+    begin
+    SetState(dsBrowse);
+    SetCurrentRecord(FActiveRecord);
+    resync([]);
+    end;
+end;
+
 procedure TDataSet.Cancel;
 
 begin
@@ -1719,24 +1801,7 @@ begin
     begin
     DataEvent(deCheckBrowseMode,0);
     DoBeforeCancel;
-    UpdateCursorPos;
-    InternalCancel;
-    FreeFieldBuffers;
-    if (State = dsInsert) and (FRecordCount = 1) then
-      begin
-      FEOF := true;
-      FBOF := true;
-      FRecordCount := 0;
-      InitRecord(ActiveBuffer);
-      SetState(dsBrowse);
-      DataEvent(deDatasetChange,0);
-      end
-    else
-      begin
-      SetState(dsBrowse);
-      SetCurrentRecord(FActiveRecord);
-      resync([]);
-      end;
+    AbandonRecord;
     DoAfterCancel;
     end;
 end;
@@ -1936,8 +2001,8 @@ begin
   try
     DoOnNewRecord;
   except
-    SetCurrentRecord(FActiveRecord);
-    resync([]);
+    if State = dsInsert then
+      AbandonRecord;
     raise;
   end;
   // mark as not modified.

@@ -219,10 +219,11 @@
              system_wasm32_wasip1threads, { 124 }
              system_wasm32_wasip2,      { 125 }
              system_powerpc64_freebsd,  { 126 }
-             system_arm_ultibo,         { 127 }
-             system_i386_ultibo,        { 128 }
-             system_x86_64_ultibo,      { 129 }
-             system_aarch64_ultibo      { 130 }
+             system_riscv64_android,    { 127 }
+             system_arm_ultibo,         { 128 }
+             system_i386_ultibo,        { 129 }
+             system_x86_64_ultibo,      { 130 }
+             system_aarch64_ultibo      { 131 }
        );
 
      type

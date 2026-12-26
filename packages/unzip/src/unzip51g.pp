@@ -176,6 +176,26 @@ the subdirectory structure;
  DontRecurse = FALSE : recurse (default)
 }
 
+FUNCTION SetUnZipOS2EAProc ( aProc : UnzipOS2EAProc ) : Pointer;
+{
+sets the internal OS/2 extended attributes callback procedure to aProc
+Returns: pointer to the original callback procedure
+}
+
+FUNCTION SetExtractOS2ExtendedAttributes ( Extract : Boolean ) : Boolean;
+{
+determine whether OS/2 extended attributes ($0009 extra field) should be
+extracted; returns the previous setting (default TRUE)
+}
+
+FUNCTION SetForceOS2LongNameEA ( Force : Boolean ) : Boolean;
+{
+force mapping of non-8.3 path components to 8.3 names and attaching OS/2
+.LONGNAME extended attributes even on filesystems that support long names;
+returns the previous setting (default FALSE; on OS/2 8.3 filesystems such
+as FAT, long names are mapped automatically when the OS rejects them)
+}
+
 {**********************************************************************}
 {**********************************************************************}
 {************ LOW LEVEL FUNCTIONS: BY CHRISTIAN GHISLER ***************}
@@ -253,11 +273,32 @@ PROCEDURE CloseZipFile ( VAR Zprec : tZiprec );  {Only free buffer, file only op
 
 IMPLEMENTATION
 
+{$IFDEF OS2}
+USES
+{$IFDEF FPC_DOTTEDUNITS}
+  OS2Api.DosCalls;
+{$ELSE FPC_DOTTEDUNITS}
+  DosCalls;
+{$ENDIF FPC_DOTTEDUNITS}
+{$ENDIF OS2}
+
+TYPE
+POS2LongNameEntry = ^TOS2LongNameEntry;
+TOS2LongNameEntry = RECORD
+  Next : POS2LongNameEntry;
+  ShortPath : ShortString;
+  LongName : ShortString;
+END;
+
 VAR
 ZipReport : UnzipReportProc;        {Global Status Report Callback}
 ZipQuestion : UnzipQuestionProc;    {Global "Question" Callback}
+ZipOS2EA : UnzipOS2EAProc;          {Global OS/2 EA Callback}
 ZipRec : TReportRec;                {Global ZIP record for callbacks}
 NoRecurseDirs : Boolean;              {Global Recurse variable}
+ExtractOS2EA : Boolean;             {Extract OS/2 extended attributes}
+ForceOS2LongNameEA : Boolean;       {Force 8.3 mapping + .LONGNAME EA}
+OS2LongNameCache : POS2LongNameEntry; {In-memory short-path -> .LONGNAME cache}
 
 {*************************************************************************}
 {$ifdef Delphi}
@@ -301,6 +342,7 @@ CONST   {Error codes returned by huft_build}
 
 CONST wsize = $8000;          {Size of sliding dictionary}
       INBUFSIZ = 1024 * 4;      {Size of input buffer}
+      MAX_OS2_EA_SIZE = 256 * 1024; {Maximum allowed uncompressed OS/2 FEA2LIST size}
 
 CONST lbits : integer = 9;
       dbits : integer = 6;
@@ -317,6 +359,8 @@ TYPE push = ^ush;
      pword = ^word;
      pwordarr = ^twordarr;
      twordarr = ARRAY [ 0..maxmax ] of word;
+     pbytearr = ^tbytearr;
+     tbytearr = ARRAY [ 0..MAX_OS2_EA_SIZE ] of byte;
      iobuf = ARRAY [ 0..inbufsiz -1 ] of byte;
 
 TYPE pphuft = ^phuft;
@@ -350,6 +394,17 @@ TYPE
     extra_field_len : word;
   END;
 
+  TExtraFieldHeader = PACKED RECORD
+    header_id,
+    data_size : word;
+  END;
+
+  TOS2ExtraFieldHeader = PACKED RECORD
+    uncompress_size : LongWord; { BSize: uncompressed FEA2LIST size }
+    compress_method : word;     { CType: compression method }
+    crc_32 : LongWord;          { EACRC: CRC-32 of uncompressed FEA2LIST }
+  END;
+
 VAR slide : PAnsiChar;            {Sliding dictionary for unzipping}
     inbuf : iobuf;            {input buffer}
     inpos, readpos : integer;  {position in input buffer, position read from file}
@@ -367,6 +422,12 @@ VAR w : longint;                 {Current Position in slide}
     totalabort,             {User pressed abort button, set in showpercent!}
     zipeof : boolean;         {read over end of zip section for this file}
     inuse : boolean;          {is unit already in use -> don't call it again!!!}
+    ea_mem_mode : boolean;    {decompress into memory buffer for OS/2 EAs}
+    ea_mem_buf : pbytearr;    {destination buffer for OS/2 EA decompression}
+    ea_mem_pos,               {bytes written into ea_mem_buf}
+    ea_mem_max : LongWord;    {allocated size of ea_mem_buf}
+    ea_mem_overflow,          {decompressed EA exceeded ea_mem_max}
+    ea_slack_sent : boolean;  {trailing zero bytes fed for inflate lookahead}
 
 (***************************************************************************)
 {.$I z_tables.pas}  {Tables for bit masking, huffman codes and CRC checking}
@@ -538,7 +599,39 @@ END;
 {************************** fill inbuf from infile *********************}
 
 PROCEDURE readbuf;
+VAR to_read : longint;
 BEGIN
+  IF ea_mem_mode THEN BEGIN
+    IF reachedsize >= compsize THEN BEGIN
+      IF NOT ea_slack_sent THEN BEGIN
+        { Provide 2 zero slack bytes for inflate Huffman lookahead without
+          reading past the $0009 extra field payload }
+        inbuf [ 0 ] := 0;
+        inbuf [ 1 ] := 0;
+        readpos := 1;
+        ea_slack_sent := TRUE;
+      END ELSE BEGIN
+        readpos := sizeof ( inbuf );
+        zipeof := TRUE;
+      END;
+    END ELSE BEGIN
+      to_read := compsize - reachedsize;
+      IF to_read > sizeof ( inbuf ) THEN
+        to_read := sizeof ( inbuf );
+      {$push} {$I-}
+      blockread ( infile, inbuf, to_read, readpos );
+      {$pop}
+      IF ( ioresult <> 0 ) OR ( readpos = 0 ) THEN BEGIN
+        readpos := sizeof ( inbuf );
+        zipeof := TRUE;
+      END ELSE BEGIN
+        inc ( reachedsize, readpos );
+        dec ( readpos );
+      END;
+    END;
+    inpos := 0;
+    exit;
+  END;
   IF reachedsize > compsize + 2 THEN BEGIN {+2: last code is smaller than requested!}
     readpos := sizeof ( inbuf ); {Simulates reading -> no blocking}
     zipeof := TRUE
@@ -668,6 +761,20 @@ FUNCTION flush ( w : word ) : boolean;
 VAR n : nword;          {True wenn OK}
 b : boolean;
 BEGIN
+  IF ea_mem_mode THEN BEGIN
+    IF w > 0 THEN BEGIN
+      IF ( ea_mem_pos > ea_mem_max ) OR ( LongWord ( w ) > ea_mem_max - ea_mem_pos ) THEN BEGIN
+        ea_mem_overflow := TRUE;
+        flush := FALSE;
+        exit;
+      END;
+      move ( slide [ 0 ], ea_mem_buf^ [ ea_mem_pos ], w );
+      inc ( ea_mem_pos, w );
+      UpdateCRC ( iobuf ( pointer ( @slide [ 0 ] ) ^ ), w );
+    END;
+    flush := TRUE;
+    exit;
+  END;
   {$push} {$I-}
   blockwrite ( outfile, slide [ 0 ], w, n );
   {$pop}
@@ -762,7 +869,7 @@ VAR a : word;                        {counter for codes of length k}
     el : word;                       {length of eob code=code 256}
 
 BEGIN
-  IF n > 256 THEN el := pword ( longint ( b ) + 256 * sizeof ( word ) ) ^
+  IF n > 256 THEN el := pword ( ptruint ( b ) + 256 * sizeof ( word ) ) ^
            ELSE el := BMAX;
   {generate counts for each bit length}
   fillchar ( c, sizeof ( c ), #0 );
@@ -906,7 +1013,7 @@ BEGIN
           j := ( i AND ( ( 1 SHL w ) -1 ) ) SHR ( w -l [ h -1 ] );
 
           {test against bad input!}
-          pt := phuft ( longint ( u [ h -1 ] ) -sizeof ( huft ) );
+          pt := phuft ( ptruint ( u [ h -1 ] ) -sizeof ( huft ) );
           IF j > pt^.v_n THEN BEGIN
             huft_free ( pointer ( u [ 0 ] ) );
             huft_build := huft_error;
@@ -921,7 +1028,7 @@ BEGIN
       {set up table entry in r}
       r.b := word ( k -w );
       r.v_t := NIL;   {Unused}   {***********}
-      IF longint ( p ) >= longint ( @v [ n ] ) THEN r.e := 99
+      IF ptruint ( p ) >= ptruint ( @v [ n ] ) THEN r.e := 99
       ELSE IF p^ < s THEN BEGIN
         IF p^ < 256 THEN r.e := 16 ELSE r.e := 15;
         r.v_n := p^;
@@ -2033,6 +2140,20 @@ VAR
 n : nword;
 b : boolean;
 BEGIN
+  IF ea_mem_mode THEN BEGIN
+    IF write_ptr > 0 THEN BEGIN
+      IF ( ea_mem_pos > ea_mem_max ) OR ( LongWord ( write_ptr ) > ea_mem_max - ea_mem_pos ) THEN BEGIN
+        ea_mem_overflow := TRUE;
+        unshrink_flush := FALSE;
+        exit;
+      END;
+      move ( writebuf^ [ 0 ], ea_mem_buf^ [ ea_mem_pos ], write_ptr );
+      inc ( ea_mem_pos, write_ptr );
+      UpdateCRC ( iobuf ( pointer ( @writebuf^ [ 0 ] ) ^ ), write_ptr );
+    END;
+    unshrink_flush := TRUE;
+    exit;
+  END;
   {$push} {$I-}
   blockwrite ( outfile, writebuf^ [ 0 ], write_ptr, n );
   {$pop}
@@ -2228,6 +2349,973 @@ BEGIN
   {stored, shrunk, imploded and deflated}
 END;
 
+{ Validate a 32-bit OS/2 FEA2LIST buffer in little-endian layout }
+FUNCTION ValidateOS2FEA2List ( AData : pbytearr; ADataSize : LongWord ) : boolean;
+VAR
+  cbList, Offset, NextOff, EntryMinSize : LongWord;
+  NameLen : byte;
+  ValLen : word;
+BEGIN
+  ValidateOS2FEA2List := FALSE;
+  IF ( AData = NIL ) OR ( ADataSize < SizeOf ( LongWord ) ) THEN
+    exit;
+  cbList := LEtoN ( Unaligned ( PLongWord ( @AData^ [ 0 ] ) ^ ) );
+  IF ( cbList < SizeOf ( LongWord ) ) OR ( cbList > ADataSize ) THEN
+    exit;
+  IF cbList = SizeOf ( LongWord ) THEN BEGIN
+    ValidateOS2FEA2List := TRUE;
+    exit;
+  END;
+  Offset := SizeOf ( LongWord );
+  WHILE TRUE DO BEGIN
+    IF cbList - Offset < 8 THEN
+      exit;
+    NextOff := LEtoN ( Unaligned ( PLongWord ( @AData^ [ Offset ] ) ^ ) );
+    NameLen := AData^ [ Offset + 5 ];
+    IF NameLen = 0 THEN
+      exit;
+    ValLen := LEtoN ( Unaligned ( PWord ( @AData^ [ Offset + 6 ] ) ^ ) );
+    EntryMinSize := 8 + LongWord ( NameLen ) + 1 + LongWord ( ValLen );
+    IF EntryMinSize > cbList - Offset THEN
+      exit;
+    IF AData^ [ Offset + 8 + NameLen ] <> 0 THEN
+      exit;
+    IF NextOff = 0 THEN
+      break;
+    IF ( NextOff < EntryMinSize ) OR ( NextOff >= cbList - Offset ) THEN
+      exit;
+    inc ( Offset, NextOff );
+  END;
+  ValidateOS2FEA2List := TRUE;
+END;
+
+{ Scan local extra fields for $0009 (OS/2 extended attributes), decompress,
+  verify CRC-32 and validate FEA2LIST structure }
+FUNCTION ReadOS2ExtraField ( extra_offset : longint; extra_len : word;
+  VAR eabuf : pbytearr; VAR easize : LongWord ) : integer;
+VAR
+  pos : LongWord;
+  ehdr : TExtraFieldHeader;
+  os2hdr : TOS2ExtraFieldHeader;
+  hid, dsize, ctype, csize : word;
+  bsize, eacrc : LongWord;
+  rd : nword;
+  rc : integer;
+  tmpbuf : pbytearr;
+
+  PROCEDURE CleanupBuf;
+  BEGIN
+    IF tmpbuf <> NIL THEN BEGIN
+      freemem ( tmpbuf, bsize );
+      tmpbuf := NIL;
+    END;
+  END;
+
+  PROCEDURE CleanupOut;
+  BEGIN
+    IF eabuf <> NIL THEN BEGIN
+      freemem ( eabuf, easize );
+      eabuf := NIL;
+      easize := 0;
+    END;
+  END;
+
+BEGIN
+  eabuf := NIL;
+  easize := 0;
+  ReadOS2ExtraField := unzip_Ok;
+  IF extra_len < SizeOf ( TExtraFieldHeader ) THEN
+    exit;
+  {$push} {$I-}
+  seek ( infile, extra_offset );
+  {$pop}
+  IF ioresult <> 0 THEN BEGIN
+    ReadOS2ExtraField := unzip_ReadErr;
+    exit;
+  END;
+  pos := 0;
+  WHILE pos + SizeOf ( TExtraFieldHeader ) <= extra_len DO BEGIN
+    {$push} {$I-}
+    blockread ( infile, ehdr, SizeOf ( ehdr ), rd );
+    {$pop}
+    IF ( ioresult <> 0 ) OR ( rd <> SizeOf ( ehdr ) ) THEN BEGIN
+      CleanupOut;
+      ReadOS2ExtraField := unzip_ReadErr;
+      exit;
+    END;
+    hid := LEtoN ( ehdr.header_id );
+    dsize := LEtoN ( ehdr.data_size );
+    inc ( pos, SizeOf ( ehdr ) );
+    IF pos + LongWord ( dsize ) > LongWord ( extra_len ) THEN BEGIN
+      IF hid = OS2_Extra_Field_ID THEN BEGIN
+        CleanupOut;
+        ReadOS2ExtraField := unzip_ZipFileErr;
+        exit;
+      END;
+      break;
+    END;
+    IF hid = OS2_Extra_Field_ID THEN BEGIN
+      IF dsize < SizeOf ( os2hdr ) THEN BEGIN
+        CleanupOut;
+        ReadOS2ExtraField := unzip_ZipFileErr;
+        exit;
+      END;
+      {$push} {$I-}
+      blockread ( infile, os2hdr, SizeOf ( os2hdr ), rd );
+      {$pop}
+      IF ( ioresult <> 0 ) OR ( rd <> SizeOf ( os2hdr ) ) THEN BEGIN
+        CleanupOut;
+        ReadOS2ExtraField := unzip_ReadErr;
+        exit;
+      END;
+      bsize := LEtoN ( os2hdr.uncompress_size );
+      ctype := LEtoN ( os2hdr.compress_method );
+      eacrc := LEtoN ( os2hdr.crc_32 );
+      csize := dsize - SizeOf ( os2hdr );
+      IF bsize = 0 THEN BEGIN
+        IF ( csize <> 0 ) OR ( eacrc <> 0 ) THEN BEGIN
+          CleanupOut;
+          ReadOS2ExtraField := unzip_ZipFileErr;
+          exit;
+        END;
+        CleanupOut;
+      END ELSE BEGIN
+        IF bsize > MAX_OS2_EA_SIZE THEN BEGIN
+          CleanupOut;
+          ReadOS2ExtraField := unzip_ZipFileErr;
+          exit;
+        END;
+        CASE ctype OF
+          0 : IF LongWord ( csize ) <> bsize THEN BEGIN
+                CleanupOut;
+                ReadOS2ExtraField := unzip_ZipFileErr;
+                exit;
+              END;
+          1, 8 : IF csize = 0 THEN BEGIN
+                   CleanupOut;
+                   ReadOS2ExtraField := unzip_ZipFileErr;
+                   exit;
+                 END;
+        ELSE
+          CleanupOut;
+          ReadOS2ExtraField := unzip_NotSupported;
+          exit;
+        END;
+        getmem ( tmpbuf, bsize );
+        ea_mem_mode := TRUE;
+        ea_mem_buf := tmpbuf;
+        ea_mem_pos := 0;
+        ea_mem_max := bsize;
+        ea_mem_overflow := FALSE;
+        ea_slack_sent := FALSE;
+        compsize := csize;
+        uncompsize := bsize;
+        reachedsize := 0;
+        totalabort := FALSE;
+        zipeof := FALSE;
+        crc32val := $FFFFFFFF;
+        CASE ctype OF
+          0 : rc := copystored;
+          1 : rc := unshrink;
+          8 : rc := inflate;
+        ELSE
+          rc := unzip_NotSupported;
+        END;
+        ea_mem_mode := FALSE;
+        ea_mem_buf := NIL;
+        fillchar ( slide [ 0 ], wsize, #0 );
+        IF ea_mem_overflow THEN BEGIN
+          CleanupBuf;
+          CleanupOut;
+          ReadOS2ExtraField := unzip_ZipFileErr;
+          exit;
+        END;
+        IF rc <> unzip_Ok THEN BEGIN
+          CleanupBuf;
+          CleanupOut;
+          IF rc = unzip_ReadErr THEN
+            ReadOS2ExtraField := unzip_ZipFileErr
+          ELSE
+            ReadOS2ExtraField := rc;
+          exit;
+        END;
+        IF ea_mem_pos <> bsize THEN BEGIN
+          CleanupBuf;
+          CleanupOut;
+          ReadOS2ExtraField := unzip_ZipFileErr;
+          exit;
+        END;
+        crc32val := NOT crc32val;
+        IF crc32val <> eacrc THEN BEGIN
+          CleanupBuf;
+          CleanupOut;
+          ReadOS2ExtraField := unzip_CRCErr;
+          exit;
+        END;
+        IF NOT ValidateOS2FEA2List ( tmpbuf, bsize ) THEN BEGIN
+          CleanupBuf;
+          CleanupOut;
+          ReadOS2ExtraField := unzip_ZipFileErr;
+          exit;
+        END;
+        CleanupOut;
+        eabuf := tmpbuf;
+        easize := bsize;
+        tmpbuf := NIL;
+      END;
+    END;
+    inc ( pos, dsize );
+    {$push} {$I-}
+    seek ( infile, extra_offset + longint ( pos ) );
+    {$pop}
+    IF ioresult <> 0 THEN BEGIN
+      CleanupOut;
+      ReadOS2ExtraField := unzip_ReadErr;
+      exit;
+    END;
+  END;
+END;
+
+{$IFDEF OS2}
+FUNCTION SetOS2ExtendedAttributes ( AFileName : PAnsiChar; AIsDirectory : boolean;
+  AData : pbytearr; ADataSize : LongWord ) : integer;
+VAR
+  PathBuf : TDirtype;
+  Len : LongWord;
+  EAOp : TEAOp2;
+  RC : Cardinal;
+BEGIN
+  SetOS2ExtendedAttributes := unzip_Ok;
+{$IFDEF EMX}
+  IF os_mode <> osOS2 THEN
+    exit;
+{$ENDIF}
+  IF ( AData = NIL ) OR ( ADataSize <= SizeOf ( LongWord ) ) OR
+     ( LEtoN ( Unaligned ( PLongWord ( @AData^ [ 0 ] ) ^ ) ) <= SizeOf ( LongWord ) ) THEN
+    exit;
+  strlcopy ( PathBuf, AFileName, SizeOf ( PathBuf ) - 1 );
+  Len := strlen ( PathBuf );
+  IF AIsDirectory AND ( Len > 1 ) AND ( PathBuf [ Len - 1 ] in [ '\', '/' ] ) AND
+     NOT ( ( Len = 3 ) AND ( PathBuf [ 1 ] = ':' ) ) THEN
+    PathBuf [ Len - 1 ] := #0;
+  IF PathBuf [ 0 ] = #0 THEN
+    exit;
+  EAOp.fpGEA2List := NIL;
+  EAOp.fpFEA2List := PFEA2List ( AData );
+  EAOp.oError := 0;
+  RC := DosSetPathInfo (
+    PathBuf,
+    ilQueryEASize,
+    PFileStatus ( @EAOp ),
+    SizeOf ( EAOp ), 0 );
+  IF RC <> 0 THEN
+    SetOS2ExtendedAttributes := unzip_WriteErr;
+END;
+{$ENDIF OS2}
+
+{$IFDEF OS2}
+CONST
+  OS2_ERROR_INVALID_NAME = 123;
+  OS2_ERROR_FILENAME_EXCED_RANGE = 206;
+{$ENDIF OS2}
+
+FUNCTION UseOS2LongNamePath : boolean;
+BEGIN
+{$IFDEF OS2}
+  {$IFDEF EMX}
+  UseOS2LongNamePath := ForceOS2LongNameEA OR ( os_mode = osOS2 );
+  {$ELSE}
+  UseOS2LongNamePath := TRUE;
+  {$ENDIF}
+{$ELSE}
+  UseOS2LongNamePath := ForceOS2LongNameEA;
+{$ENDIF}
+END;
+
+FUNCTION IsValidFATChar ( c : AnsiChar ) : boolean;
+BEGIN
+  IsValidFATChar := ( c > ' ' ) AND ( c <> #$7F ) AND
+    NOT ( c in [ '"', '*', '+', ',', '/', ':', ';', '<', '=', '>', '?', '[', '\', ']', '|' ] );
+END;
+
+FUNCTION IsReservedFATDeviceName ( CONST ABase : ShortString ) : boolean;
+BEGIN
+  IsReservedFATDeviceName :=
+    ( ABase = 'CON' ) OR ( ABase = 'PRN' ) OR ( ABase = 'AUX' ) OR
+    ( ABase = 'NUL' ) OR ( ABase = 'CLOCK$' ) OR
+    ( ( Length ( ABase ) = 4 ) AND
+      ( ( Copy ( ABase, 1, 3 ) = 'COM' ) OR ( Copy ( ABase, 1, 3 ) = 'LPT' ) ) AND
+      ( ABase [ 4 ] in [ '1'..'9' ] ) );
+END;
+
+FUNCTION IsValidFAT83Name ( CONST AName : ShortString ) : boolean;
+VAR
+  i, DotPos, BaseLen, ExtLen : integer;
+  Base : ShortString;
+BEGIN
+  IsValidFAT83Name := FALSE;
+  IF Length ( AName ) = 0 THEN
+    exit;
+  IF ( AName = '.' ) OR ( AName = '..' ) THEN BEGIN
+    IsValidFAT83Name := TRUE;
+    exit;
+  END;
+  DotPos := 0;
+  FOR i := 1 TO Length ( AName ) DO BEGIN
+    IF AName [ i ] = '.' THEN BEGIN
+      IF DotPos <> 0 THEN
+        exit;
+      DotPos := i;
+    END ELSE IF NOT IsValidFATChar ( AName [ i ] ) THEN
+      exit;
+  END;
+  IF DotPos = 0 THEN BEGIN
+    BaseLen := Length ( AName );
+    ExtLen := 0;
+    IF BaseLen > 8 THEN
+      exit;
+    Base := Upper ( AName );
+  END ELSE BEGIN
+    BaseLen := DotPos - 1;
+    ExtLen := Length ( AName ) - DotPos;
+    IF ( BaseLen < 1 ) OR ( BaseLen > 8 ) OR ( ExtLen < 1 ) OR ( ExtLen > 3 ) THEN
+      exit;
+    Base := Upper ( Copy ( AName, 1, BaseLen ) );
+  END;
+  IF IsReservedFATDeviceName ( Base ) THEN
+    exit;
+  IsValidFAT83Name := TRUE;
+END;
+
+FUNCTION MapComponentToFAT83 ( CONST AName : ShortString; ACollisionIdx : LongWord ) : ShortString;
+VAR
+  i, LastDot, BaseEnd : integer;
+  HasNonDotBefore : boolean;
+  c : AnsiChar;
+  Base, Ext, NumStr, Suffix : ShortString;
+BEGIN
+  LastDot := 0;
+  FOR i := Length ( AName ) DOWNTO 1 DO
+    IF AName [ i ] = '.' THEN BEGIN
+      LastDot := i;
+      break;
+    END;
+  HasNonDotBefore := FALSE;
+  IF ( LastDot > 1 ) AND ( LastDot < Length ( AName ) ) THEN BEGIN
+    FOR i := 1 TO LastDot - 1 DO
+      IF AName [ i ] <> '.' THEN BEGIN
+        HasNonDotBefore := TRUE;
+        break;
+      END;
+  END;
+  IF HasNonDotBefore THEN
+    BaseEnd := LastDot - 1
+  ELSE BEGIN
+    LastDot := 0;
+    BaseEnd := Length ( AName );
+  END;
+  Base := '';
+  FOR i := 1 TO BaseEnd DO BEGIN
+    c := AName [ i ];
+    IF ( c = '.' ) OR ( NOT IsValidFATChar ( c ) ) THEN
+      c := '_'
+    ELSE
+      c := UpCase ( c );
+    IF Length ( Base ) < 16 THEN
+      Base := Base + c;
+  END;
+  IF Base = '' THEN
+    Base := '_';
+  Ext := '';
+  IF LastDot > 0 THEN BEGIN
+    FOR i := LastDot + 1 TO Length ( AName ) DO BEGIN
+      IF Length ( Ext ) >= 3 THEN
+        break;
+      c := AName [ i ];
+      IF ( c = '.' ) OR ( NOT IsValidFATChar ( c ) ) THEN
+        c := '_'
+      ELSE
+        c := UpCase ( c );
+      Ext := Ext + c;
+    END;
+  END;
+  IF ACollisionIdx = 0 THEN BEGIN
+    IF Length ( Base ) > 8 THEN
+      Base := Copy ( Base, 1, 8 );
+    IF IsReservedFATDeviceName ( Base ) THEN
+      Base := Base + '_';
+  END ELSE BEGIN
+    Str ( ACollisionIdx, NumStr );
+    Suffix := '~' + NumStr;
+    IF Length ( Suffix ) >= 8 THEN
+      Base := Copy ( Suffix, 1, 8 )
+    ELSE
+      Base := Copy ( Base, 1, 8 - Length ( Suffix ) ) + Suffix;
+  END;
+  IF Ext <> '' THEN
+    MapComponentToFAT83 := Base + '.' + Ext
+  ELSE
+    MapComponentToFAT83 := Base;
+END;
+
+FUNCTION BuildOS2LongNameFEA2List ( CONST ALongName : ShortString;
+  VAR AData : pbytearr; VAR ADataSize : LongWord ) : boolean;
+VAR
+  NameLen, ValLen, TotalSize : LongWord;
+BEGIN
+  AData := NIL;
+  ADataSize := 0;
+  BuildOS2LongNameFEA2List := FALSE;
+  IF Length ( ALongName ) = 0 THEN
+    exit;
+  NameLen := Length ( OS2_EA_LongName );
+  ValLen := 4 + LongWord ( Length ( ALongName ) );
+  TotalSize := SizeOf ( LongWord ) + 8 + NameLen + 1 + ValLen;
+  getmem ( AData, TotalSize );
+  fillchar ( AData^, TotalSize, 0 );
+  Unaligned ( PLongWord ( @AData^ [ 0 ] ) ^ ) := NtoLE ( TotalSize );
+  Unaligned ( PLongWord ( @AData^ [ 4 ] ) ^ ) := 0;
+  AData^ [ 8 ] := 0;
+  AData^ [ 9 ] := Byte ( NameLen );
+  Unaligned ( PWord ( @AData^ [ 10 ] ) ^ ) := NtoLE ( Word ( ValLen ) );
+  move ( OS2_EA_LongName [ 1 ], AData^ [ 12 ], NameLen );
+  AData^ [ 12 + NameLen ] := 0;
+  Unaligned ( PWord ( @AData^ [ 12 + NameLen + 1 ] ) ^ ) := NtoLE ( Word ( OS2_EA_Type_ASCII ) );
+  Unaligned ( PWord ( @AData^ [ 12 + NameLen + 3 ] ) ^ ) := NtoLE ( Word ( Length ( ALongName ) ) );
+  move ( ALongName [ 1 ], AData^ [ 12 + NameLen + 5 ], Length ( ALongName ) );
+  ADataSize := TotalSize;
+  BuildOS2LongNameFEA2List := TRUE;
+END;
+
+FUNCTION ExtractOS2LongNameFromFEA2List ( AData : pbytearr; ADataSize : LongWord;
+  VAR ALongName : ShortString ) : boolean;
+VAR
+  cbList, Offset, NextOff, ValOff : LongWord;
+  NameLen : byte;
+  ValLen, EAType, StrLen : word;
+  EAName : ShortString;
+BEGIN
+  ALongName := '';
+  ExtractOS2LongNameFromFEA2List := FALSE;
+  IF NOT ValidateOS2FEA2List ( AData, ADataSize ) THEN
+    exit;
+  cbList := LEtoN ( Unaligned ( PLongWord ( @AData^ [ 0 ] ) ^ ) );
+  IF cbList <= SizeOf ( LongWord ) THEN
+    exit;
+  Offset := SizeOf ( LongWord );
+  WHILE TRUE DO BEGIN
+    NextOff := LEtoN ( Unaligned ( PLongWord ( @AData^ [ Offset ] ) ^ ) );
+    NameLen := AData^ [ Offset + 5 ];
+    ValLen := LEtoN ( Unaligned ( PWord ( @AData^ [ Offset + 6 ] ) ^ ) );
+    IF NameLen = Length ( OS2_EA_LongName ) THEN BEGIN
+      SetLength ( EAName, NameLen );
+      move ( AData^ [ Offset + 8 ], EAName [ 1 ], NameLen );
+      IF Upper ( EAName ) = OS2_EA_LongName THEN BEGIN
+        ValOff := Offset + 8 + LongWord ( NameLen ) + 1;
+        IF ValLen >= 4 THEN BEGIN
+          EAType := LEtoN ( Unaligned ( PWord ( @AData^ [ ValOff ] ) ^ ) );
+          StrLen := LEtoN ( Unaligned ( PWord ( @AData^ [ ValOff + 2 ] ) ^ ) );
+          IF ( EAType = OS2_EA_Type_ASCII ) AND ( StrLen > 0 ) AND
+             ( StrLen <= 255 ) AND ( LongWord ( StrLen ) + 4 <= LongWord ( ValLen ) ) THEN BEGIN
+            SetLength ( ALongName, StrLen );
+            move ( AData^ [ ValOff + 4 ], ALongName [ 1 ], StrLen );
+            ExtractOS2LongNameFromFEA2List := TRUE;
+            exit;
+          END;
+        END;
+      END;
+    END;
+    IF NextOff = 0 THEN
+      break;
+    inc ( Offset, NextOff );
+  END;
+END;
+
+FUNCTION NormalizeOS2CachePath ( CONST APath : ShortString ) : ShortString;
+VAR
+  Expanded : ShortString;
+  i : integer;
+BEGIN
+  Expanded := FExpand ( APath );
+  FOR i := 1 TO Length ( Expanded ) DO
+    IF Expanded [ i ] in [ '/', '\' ] THEN
+      Expanded [ i ] := DirSep;
+  WHILE ( Length ( Expanded ) > 1 ) AND ( Expanded [ Length ( Expanded ) ] = DirSep ) AND
+        NOT ( ( Length ( Expanded ) = 3 ) AND ( Expanded [ 2 ] = ':' ) ) DO
+    SetLength ( Expanded, Length ( Expanded ) - 1 );
+  NormalizeOS2CachePath := Upper ( Expanded );
+END;
+
+PROCEDURE ClearOS2LongNameCache;
+VAR
+  Cur, NextNode : POS2LongNameEntry;
+BEGIN
+  Cur := OS2LongNameCache;
+  WHILE Cur <> NIL DO BEGIN
+    NextNode := Cur^.Next;
+    Dispose ( Cur );
+    Cur := NextNode;
+  END;
+  OS2LongNameCache := NIL;
+END;
+
+PROCEDURE SetCachedOS2LongName ( CONST APath, ALongName : ShortString );
+VAR
+  Key : ShortString;
+  Cur : POS2LongNameEntry;
+BEGIN
+  Key := NormalizeOS2CachePath ( APath );
+  Cur := OS2LongNameCache;
+  WHILE Cur <> NIL DO BEGIN
+    IF Cur^.ShortPath = Key THEN BEGIN
+      Cur^.LongName := ALongName;
+      exit;
+    END;
+    Cur := Cur^.Next;
+  END;
+  New ( Cur );
+  Cur^.ShortPath := Key;
+  Cur^.LongName := ALongName;
+  Cur^.Next := OS2LongNameCache;
+  OS2LongNameCache := Cur;
+END;
+
+FUNCTION GetCachedOS2LongName ( CONST APath : ShortString;
+  VAR ALongName : ShortString ) : boolean;
+VAR
+  Key : ShortString;
+  Cur : POS2LongNameEntry;
+BEGIN
+  ALongName := '';
+  GetCachedOS2LongName := FALSE;
+  Key := NormalizeOS2CachePath ( APath );
+  Cur := OS2LongNameCache;
+  WHILE Cur <> NIL DO BEGIN
+    IF Cur^.ShortPath = Key THEN BEGIN
+      ALongName := Cur^.LongName;
+      GetCachedOS2LongName := TRUE;
+      exit;
+    END;
+    Cur := Cur^.Next;
+  END;
+END;
+
+FUNCTION PathEntryExists ( CONST APath : ShortString; VAR AIsDir : boolean ) : boolean;
+VAR
+  CleanPath : ShortString;
+  f : file;
+  attr : word;
+BEGIN
+  PathEntryExists := FALSE;
+  AIsDir := FALSE;
+  CleanPath := APath;
+  WHILE ( Length ( CleanPath ) > 1 ) AND ( CleanPath [ Length ( CleanPath ) ] in [ '/', '\' ] ) AND
+        NOT ( ( Length ( CleanPath ) = 3 ) AND ( CleanPath [ 2 ] = ':' ) ) DO
+    SetLength ( CleanPath, Length ( CleanPath ) - 1 );
+  IF CleanPath = '' THEN
+    exit;
+  assign ( f, CleanPath );
+  GetFAttr ( f, attr );
+  IF {$ifndef Delphi}{$IFDEF FPC_DOTTEDUNITS}TP.{$ENDIF}Dos.{$endif}DosError = 0 THEN BEGIN
+    PathEntryExists := TRUE;
+    AIsDir := ( attr AND Directory ) <> 0;
+  END;
+END;
+
+FUNCTION JoinOS2Path ( CONST ABase, AComp : ShortString; VAR AOut : ShortString ) : boolean;
+BEGIN
+  JoinOS2Path := FALSE;
+  IF ABase = '' THEN BEGIN
+    AOut := AComp;
+    JoinOS2Path := TRUE;
+  END ELSE IF ABase [ Length ( ABase ) ] in [ '/', '\', ':' ] THEN BEGIN
+    IF Length ( ABase ) + Length ( AComp ) > 255 THEN
+      exit;
+    AOut := ABase + AComp;
+    JoinOS2Path := TRUE;
+  END ELSE BEGIN
+    IF Length ( ABase ) + 1 + Length ( AComp ) > 255 THEN
+      exit;
+    AOut := ABase + DirSep + AComp;
+    JoinOS2Path := TRUE;
+  END;
+END;
+
+{$IFDEF OS2}
+FUNCTION IsOS2PathComponentValid ( CONST AParentDir, AComp : ShortString ) : boolean;
+VAR
+  Joined : ShortString;
+  TestPath : TDirtype;
+  FS3 : TFileStatus3;
+  RC : Cardinal;
+BEGIN
+  IsOS2PathComponentValid := TRUE;
+{$IFDEF EMX}
+  IF os_mode <> osOS2 THEN
+    exit;
+{$ENDIF}
+  IF NOT JoinOS2Path ( AParentDir, AComp, Joined ) THEN BEGIN
+    IsOS2PathComponentValid := FALSE;
+    exit;
+  END;
+{$ifndef BIT32}
+  IF Length ( Joined ) > tFSize THEN BEGIN
+    IsOS2PathComponentValid := FALSE;
+    exit;
+  END;
+{$endif}
+  IF Length ( Joined ) > 0 THEN
+    move ( Joined [ 1 ], TestPath [ 0 ], Length ( Joined ) );
+  TestPath [ Length ( Joined ) ] := #0;
+  FillChar ( FS3, SizeOf ( FS3 ), 0 );
+  RC := DosQueryPathInfo (
+    TestPath,
+    ilStandard,
+    PFileStatus ( @FS3 ),
+    SizeOf ( FS3 ) );
+  IsOS2PathComponentValid := ( RC <> OS2_ERROR_FILENAME_EXCED_RANGE ) AND
+                             ( RC <> OS2_ERROR_INVALID_NAME );
+END;
+
+FUNCTION QueryOS2LongNameEA ( CONST APath : ShortString;
+  VAR ALongName : ShortString ) : boolean;
+VAR
+  CleanPath : ShortString;
+  PathBuf : TDirtype;
+  GEABuf : ARRAY [ 0..31 ] of byte;
+  FEABuf : ARRAY [ 0..511 ] of byte;
+  EAOp : TEAOp2;
+  NameLen : LongWord;
+  RC : Cardinal;
+BEGIN
+  ALongName := '';
+  QueryOS2LongNameEA := FALSE;
+{$IFDEF EMX}
+  IF os_mode <> osOS2 THEN
+    exit;
+{$ENDIF}
+  CleanPath := APath;
+  WHILE ( Length ( CleanPath ) > 1 ) AND ( CleanPath [ Length ( CleanPath ) ] in [ '/', '\' ] ) AND
+        NOT ( ( Length ( CleanPath ) = 3 ) AND ( CleanPath [ 2 ] = ':' ) ) DO
+    SetLength ( CleanPath, Length ( CleanPath ) - 1 );
+  IF CleanPath = '' THEN
+    exit;
+{$ifndef BIT32}
+  IF Length ( CleanPath ) > tFSize THEN
+    exit;
+{$endif}
+  move ( CleanPath [ 1 ], PathBuf [ 0 ], Length ( CleanPath ) );
+  PathBuf [ Length ( CleanPath ) ] := #0;
+  NameLen := Length ( OS2_EA_LongName );
+  FillChar ( GEABuf, SizeOf ( GEABuf ), 0 );
+  Unaligned ( PLongWord ( @GEABuf [ 0 ] ) ^ ) := NtoLE ( LongWord ( 4 + 4 + 1 + NameLen + 1 ) );
+  Unaligned ( PLongWord ( @GEABuf [ 4 ] ) ^ ) := 0;
+  GEABuf [ 8 ] := Byte ( NameLen );
+  move ( OS2_EA_LongName [ 1 ], GEABuf [ 9 ], NameLen );
+  GEABuf [ 9 + NameLen ] := 0;
+  FillChar ( FEABuf, SizeOf ( FEABuf ), 0 );
+  Unaligned ( PLongWord ( @FEABuf [ 0 ] ) ^ ) := NtoLE ( LongWord ( SizeOf ( FEABuf ) ) );
+  EAOp.fpGEA2List := PGEA2List ( @GEABuf [ 0 ] );
+  EAOp.fpFEA2List := PFEA2List ( @FEABuf [ 0 ] );
+  EAOp.oError := 0;
+  RC := DosQueryPathInfo (
+    PathBuf,
+    ilQueryEAs,
+    PFileStatus ( @EAOp ),
+    SizeOf ( EAOp ) );
+  IF RC = 0 THEN
+    QueryOS2LongNameEA := ExtractOS2LongNameFromFEA2List ( pbytearr ( @FEABuf [ 0 ] ),
+      SizeOf ( FEABuf ), ALongName );
+END;
+{$ENDIF OS2}
+
+FUNCTION GetExistingOS2LongName ( CONST APath : ShortString;
+  VAR ALongName : ShortString ) : boolean;
+BEGIN
+{$IFDEF OS2}
+  IF QueryOS2LongNameEA ( APath, ALongName ) THEN BEGIN
+    GetExistingOS2LongName := TRUE;
+    exit;
+  END;
+{$ENDIF OS2}
+  GetExistingOS2LongName := GetCachedOS2LongName ( APath, ALongName );
+END;
+
+FUNCTION ApplyOS2LongNameEA ( AFileName : PAnsiChar; AIsDirectory : boolean;
+  CONST ALongName : ShortString ) : integer;
+VAR
+  lnbuf : pbytearr;
+  lnsize : LongWord;
+BEGIN
+  ApplyOS2LongNameEA := unzip_Ok;
+  IF Length ( ALongName ) = 0 THEN
+    exit;
+{$IFDEF FPC}
+  IF NOT ( ExtractOS2EA OR Assigned ( ZipOS2EA ) ) THEN
+{$ELSE}
+  IF NOT ( ExtractOS2EA OR ( @ZipOS2EA <> NIL ) ) THEN
+{$ENDIF}
+    exit;
+  lnbuf := NIL;
+  lnsize := 0;
+  IF NOT BuildOS2LongNameFEA2List ( ALongName, lnbuf, lnsize ) THEN
+    exit;
+{$IFDEF FPC}
+  IF Assigned ( ZipOS2EA ) THEN
+{$ELSE}
+  IF @ZipOS2EA <> NIL THEN
+{$ENDIF}
+    ZipOS2EA ( AFileName, lnbuf, lnsize );
+{$IFDEF OS2}
+  IF ExtractOS2EA THEN
+    ApplyOS2LongNameEA := SetOS2ExtendedAttributes ( AFileName, AIsDirectory, lnbuf, lnsize );
+{$ENDIF OS2}
+  freemem ( lnbuf, lnsize );
+END;
+
+FUNCTION ResolveOS2LongNamePath ( AOutName : PAnsiChar; AIsDir : boolean;
+  ACreateDirs : boolean; AApplyDirEAs : boolean;
+  VAR AResolvedPath : TDirtype; VAR ALeafLongName : ShortString;
+  VAR ALeafMapped : boolean ) : integer;
+VAR
+  TotalLen, Pos, StartPos, CompLen, NextPos, CollisionIdx : LongWord;
+  CurPath, Comp, MappedComp, DirectPath, CandPath, ExistingLongName : ShortString;
+  DirBuf : TDirtype;
+  IsLeafComp, WantDir, NeedMap, Exists, ExistingIsDir, Found : boolean;
+  rc : integer;
+BEGIN
+  ResolveOS2LongNamePath := unzip_Ok;
+  AResolvedPath [ 0 ] := #0;
+  ALeafLongName := '';
+  ALeafMapped := FALSE;
+  TotalLen := strlen ( AOutName );
+  Pos := 0;
+  CurPath := '';
+{$ifdef unix}
+  IF ( TotalLen > 0 ) AND ( AOutName [ 0 ] = '/' ) THEN BEGIN
+    CurPath := '/';
+    Pos := 1;
+  END;
+{$else}
+  IF ( TotalLen >= 2 ) AND ( AOutName [ 0 ] in [ '/', '\' ] ) AND
+     ( AOutName [ 1 ] in [ '/', '\' ] ) THEN BEGIN
+    CurPath := '\\';
+    Pos := 2;
+    WHILE ( Pos < TotalLen ) AND NOT ( AOutName [ Pos ] in [ '/', '\' ] ) DO BEGIN
+      IF Length ( CurPath ) >= 255 THEN BEGIN
+        ResolveOS2LongNamePath := unzip_WriteErr;
+        exit;
+      END;
+      CurPath := CurPath + AOutName [ Pos ];
+      inc ( Pos );
+    END;
+    IF ( Pos < TotalLen ) AND ( AOutName [ Pos ] in [ '/', '\' ] ) THEN BEGIN
+      IF Length ( CurPath ) >= 255 THEN BEGIN
+        ResolveOS2LongNamePath := unzip_WriteErr;
+        exit;
+      END;
+      CurPath := CurPath + DirSep;
+      inc ( Pos );
+      WHILE ( Pos < TotalLen ) AND NOT ( AOutName [ Pos ] in [ '/', '\' ] ) DO BEGIN
+        IF Length ( CurPath ) >= 255 THEN BEGIN
+          ResolveOS2LongNamePath := unzip_WriteErr;
+          exit;
+        END;
+        CurPath := CurPath + AOutName [ Pos ];
+        inc ( Pos );
+      END;
+      IF ( Pos < TotalLen ) AND ( AOutName [ Pos ] in [ '/', '\' ] ) THEN BEGIN
+        IF Length ( CurPath ) >= 255 THEN BEGIN
+          ResolveOS2LongNamePath := unzip_WriteErr;
+          exit;
+        END;
+        CurPath := CurPath + DirSep;
+        inc ( Pos );
+      END;
+    END;
+  END ELSE IF ( TotalLen >= 2 ) AND ( AOutName [ 1 ] = ':' ) THEN BEGIN
+    CurPath := AOutName [ 0 ] + ':';
+    Pos := 2;
+    IF ( Pos < TotalLen ) AND ( AOutName [ Pos ] in [ '/', '\' ] ) THEN BEGIN
+      CurPath := CurPath + DirSep;
+      inc ( Pos );
+    END;
+  END ELSE IF ( TotalLen > 0 ) AND ( AOutName [ 0 ] in [ '/', '\' ] ) THEN BEGIN
+    CurPath := DirSep;
+    Pos := 1;
+  END;
+{$endif}
+
+  WHILE ( Pos < TotalLen ) AND ( AOutName [ Pos ] in [ '/', '\' ] ) DO
+    inc ( Pos );
+
+  WHILE Pos < TotalLen DO BEGIN
+    StartPos := Pos;
+    WHILE ( Pos < TotalLen ) AND NOT ( AOutName [ Pos ] in [ '/', '\' ] ) DO
+      inc ( Pos );
+    CompLen := Pos - StartPos;
+    IF CompLen > 255 THEN BEGIN
+      ResolveOS2LongNamePath := unzip_WriteErr;
+      exit;
+    END;
+    SetLength ( Comp, CompLen );
+    move ( AOutName [ StartPos ], Comp [ 1 ], CompLen );
+    NextPos := Pos;
+    WHILE ( NextPos < TotalLen ) AND ( AOutName [ NextPos ] in [ '/', '\' ] ) DO
+      inc ( NextPos );
+    IsLeafComp := NextPos >= TotalLen;
+    WantDir := ( NOT IsLeafComp ) OR AIsDir;
+
+    IF NOT JoinOS2Path ( CurPath, Comp, DirectPath ) THEN BEGIN
+      ResolveOS2LongNamePath := unzip_WriteErr;
+      exit;
+    END;
+
+    { Preserve already-existing intermediate directories (e.g. TargetDirectory) as-is }
+    IF ( NOT IsLeafComp ) AND PathEntryExists ( DirectPath, ExistingIsDir ) AND ExistingIsDir THEN BEGIN
+      CurPath := DirectPath;
+      Pos := NextPos;
+      continue;
+    END;
+
+    IF ( Comp = '.' ) OR ( Comp = '..' ) THEN
+      NeedMap := FALSE
+    ELSE IF ForceOS2LongNameEA THEN
+      NeedMap := NOT IsValidFAT83Name ( Comp )
+    ELSE
+{$IFDEF OS2}
+      NeedMap := NOT IsOS2PathComponentValid ( CurPath, Comp );
+{$ELSE}
+      NeedMap := FALSE;
+{$ENDIF}
+
+    IF NOT NeedMap THEN BEGIN
+      CandPath := DirectPath;
+      IF WantDir THEN BEGIN
+        Exists := PathEntryExists ( CandPath, ExistingIsDir );
+        IF Exists THEN BEGIN
+          IF NOT ExistingIsDir THEN BEGIN
+            ResolveOS2LongNamePath := unzip_WriteErr;
+            exit;
+          END;
+        END ELSE IF ACreateDirs THEN BEGIN
+          {$push} {$I-}
+          mkdir ( CandPath );
+          {$pop}
+          IF ioresult <> 0 THEN BEGIN
+            ResolveOS2LongNamePath := unzip_WriteErr;
+            exit;
+          END;
+        END ELSE IF NOT IsLeafComp THEN BEGIN
+          AResolvedPath [ 0 ] := #0;
+          exit;
+        END;
+      END;
+      IF IsLeafComp THEN BEGIN
+        ALeafMapped := FALSE;
+        ALeafLongName := '';
+      END;
+      CurPath := CandPath;
+    END ELSE BEGIN
+      Found := FALSE;
+      Exists := FALSE;
+      FOR CollisionIdx := 0 TO 9999 DO BEGIN
+        MappedComp := MapComponentToFAT83 ( Comp, CollisionIdx );
+        IF NOT JoinOS2Path ( CurPath, MappedComp, CandPath ) THEN BEGIN
+          ResolveOS2LongNamePath := unzip_WriteErr;
+          exit;
+        END;
+        Exists := PathEntryExists ( CandPath, ExistingIsDir );
+        IF NOT Exists THEN BEGIN
+          Found := TRUE;
+          break;
+        END;
+        IF ExistingIsDir = WantDir THEN BEGIN
+          IF GetExistingOS2LongName ( CandPath, ExistingLongName ) AND
+             ( Upper ( ExistingLongName ) = Upper ( Comp ) ) THEN BEGIN
+            Found := TRUE;
+            break;
+          END;
+        END;
+      END;
+      IF NOT Found THEN BEGIN
+        ResolveOS2LongNamePath := unzip_WriteErr;
+        exit;
+      END;
+      IF NOT IsLeafComp THEN BEGIN
+        IF NOT Exists THEN BEGIN
+          IF ACreateDirs THEN BEGIN
+            {$push} {$I-}
+            mkdir ( CandPath );
+            {$pop}
+            IF ioresult <> 0 THEN BEGIN
+              ResolveOS2LongNamePath := unzip_WriteErr;
+              exit;
+            END;
+            SetCachedOS2LongName ( CandPath, Comp );
+            IF AApplyDirEAs THEN BEGIN
+{$ifndef BIT32}
+              IF Length ( CandPath ) + 1 > tFSize THEN BEGIN
+                ResolveOS2LongNamePath := unzip_WriteErr;
+                exit;
+              END;
+{$endif}
+              move ( CandPath [ 1 ], DirBuf [ 0 ], Length ( CandPath ) );
+              DirBuf [ Length ( CandPath ) ] := DirSep;
+              DirBuf [ Length ( CandPath ) + 1 ] := #0;
+              rc := ApplyOS2LongNameEA ( DirBuf, TRUE, Comp );
+              IF rc <> unzip_Ok THEN BEGIN
+                ResolveOS2LongNamePath := rc;
+                exit;
+              END;
+            END;
+          END ELSE BEGIN
+            AResolvedPath [ 0 ] := #0;
+            exit;
+          END;
+        END;
+      END ELSE IF AIsDir THEN BEGIN
+        IF ACreateDirs THEN BEGIN
+          IF NOT Exists THEN BEGIN
+            {$push} {$I-}
+            mkdir ( CandPath );
+            {$pop}
+            IF ioresult <> 0 THEN BEGIN
+              ResolveOS2LongNamePath := unzip_WriteErr;
+              exit;
+            END;
+          END;
+          SetCachedOS2LongName ( CandPath, Comp );
+        END;
+        ALeafMapped := TRUE;
+        ALeafLongName := Comp;
+      END ELSE BEGIN
+        ALeafMapped := TRUE;
+        ALeafLongName := Comp;
+      END;
+      CurPath := CandPath;
+    END;
+    Pos := NextPos;
+  END;
+
+  IF AIsDir AND ( Length ( CurPath ) > 0 ) AND NOT ( CurPath [ Length ( CurPath ) ] in [ '/', '\' ] ) THEN BEGIN
+    IF Length ( CurPath ) >= 255 THEN BEGIN
+      ResolveOS2LongNamePath := unzip_WriteErr;
+      exit;
+    END;
+    CurPath := CurPath + DirSep;
+  END;
+{$ifndef BIT32}
+  IF Length ( CurPath ) > tFSize THEN BEGIN
+    ResolveOS2LongNamePath := unzip_WriteErr;
+    exit;
+  END;
+{$endif}
+  IF Length ( CurPath ) > 0 THEN
+    move ( CurPath [ 1 ], AResolvedPath [ 0 ], Length ( CurPath ) );
+  AResolvedPath [ Length ( CurPath ) ] := #0;
+END;
+
 {******************** main low level function: unzipfile ********************}
 {written and not copyrighted by Christian Ghisler}
 FUNCTION unzipfile ( in_name : PAnsiChar;out_name : PAnsiChar;offset : longint;
@@ -2239,14 +3327,37 @@ VAR err : integer;
     buf0 : ARRAY [ 0..3 ] of AnsiChar;
 {$endif}
     storefilemode,
-    timedate : longint;
+    timedate,
+    extra_offset,
+    file_compsize,
+    file_uncompsize : longint;
+    extra_len : word;
     originalcrc : cardinal;    {crc from zip-header}
     ziptype, aResult : integer;
     p, p1 : PAnsiChar;
     isadir : boolean;
-    oldcurdir : string [ 80 ];
+    oldcurdir : string{$ifndef BIT32} [ 80 ]{$endif};
+    eabuf : pbytearr;
+    easize : LongWord;
+    resolved_name : TDirtype;
+    leaf_longname : ShortString;
+    leaf_mapped, use_os2_ln : boolean;
+
+  PROCEDURE FreeEA;
+  BEGIN
+    IF eabuf <> NIL THEN BEGIN
+      freemem ( eabuf, easize );
+      eabuf := NIL;
+      easize := 0;
+    END;
+  END;
 
 BEGIN
+  eabuf := NIL;
+  easize := 0;
+  leaf_longname := '';
+  leaf_mapped := FALSE;
+  use_os2_ln := UseOS2LongNamePath;
   getmem ( slide, wsize );
   fillchar ( slide [ 0 ], wsize, #0 );
   assign ( infile, strpas(in_name) );
@@ -2292,16 +3403,19 @@ BEGIN
     exit
   END;
 
-  {calculate offset of data}
-  offset := offset + header^.filename_len + header^.extra_field_len + sizeof ( tlocalheader );
+  {calculate offset of extra fields and data}
+  extra_offset := offset + header^.filename_len + sizeof ( tlocalheader );
+  extra_len := header^.extra_field_len;
+  offset := extra_offset + extra_len;
   timedate := header^.file_timedate;
+  hufttype := header^.bit_flag;
   IF ( hufttype AND 8 ) = 0 THEN BEGIN  {Size and crc at the beginning}
-    compsize := header^.compress_size;
-    uncompsize := header^.uncompress_size;
+    file_compsize := header^.compress_size;
+    file_uncompsize := header^.uncompress_size;
     originalcrc := header^.crc_32;
   END ELSE BEGIN
-    compsize := maxlongint;           {Don't get a sudden zipeof!}
-    uncompsize := maxlongint;
+    file_compsize := maxlongint;           {Don't get a sudden zipeof!}
+    file_uncompsize := maxlongint;
     originalcrc := 0
   END;
   ziptype := header^.zip_type;     {0=stored, 6=imploded, 8=deflated}
@@ -2312,7 +3426,6 @@ BEGIN
     inuse := FALSE;
     exit;
   END;
-  hufttype := header^.bit_flag;
   IF ( hufttype AND 1 ) <> 0 THEN BEGIN {encrypted}
     freemem ( slide, wsize );
     close ( infile );
@@ -2321,17 +3434,78 @@ BEGIN
     exit;
   END;
 
+  isadir := ( strlen ( out_name ) > 0 ) AND ( out_name [ strlen ( out_name ) -1 ] in ['/','\'] );
+  IF ( extra_len >= SizeOf ( TExtraFieldHeader ) ) AND
+     ( ExtractOS2EA OR Assigned ( ZipOS2EA ) ) AND
+     NOT ( isadir AND NoRecurseDirs ) THEN BEGIN
+    aResult := ReadOS2ExtraField ( extra_offset, extra_len, eabuf, easize );
+    IF aResult <> unzip_Ok THEN BEGIN
+      FreeEA;
+      freemem ( slide, wsize );
+      close ( infile );
+      unzipfile := aResult;
+      inuse := FALSE;
+      exit;
+    END;
+  END;
+
+  compsize := file_compsize;
+  uncompsize := file_uncompsize;
   reachedsize := 0;
   seek ( infile, offset );
 
-  assign ( outfile, strpas(out_name) );
+  strlcopy ( resolved_name, out_name, SizeOf ( resolved_name ) - 1 );
+  IF use_os2_ln THEN BEGIN
+    IF isadir AND NoRecurseDirs THEN BEGIN
+      FreeEA;
+      freemem ( slide, wsize );
+      unzipfile := unzip_Ok;
+      close ( infile );
+      inuse := FALSE;
+      exit;
+    END;
+    aResult := ResolveOS2LongNamePath ( out_name, isadir, TRUE, TRUE,
+      resolved_name, leaf_longname, leaf_mapped );
+    IF aResult <> unzip_Ok THEN BEGIN
+      FreeEA;
+      freemem ( slide, wsize );
+      close ( infile );
+      unzipfile := aResult;
+      inuse := FALSE;
+      exit;
+    END;
+    IF isadir THEN BEGIN
+      aResult := unzip_Ok;
+      IF ( eabuf <> NIL ) AND ( easize > 0 ) THEN BEGIN
+{$IFDEF FPC}
+        IF Assigned ( ZipOS2EA ) THEN
+{$ELSE}
+        IF @ZipOS2EA <> NIL THEN
+{$ENDIF}
+          ZipOS2EA ( resolved_name, eabuf, easize );
+{$IFDEF OS2}
+        IF ExtractOS2EA THEN
+          aResult := SetOS2ExtendedAttributes ( resolved_name, TRUE, eabuf, easize );
+{$ENDIF OS2}
+      END;
+      IF ( aResult = unzip_Ok ) AND leaf_mapped THEN
+        aResult := ApplyOS2LongNameEA ( resolved_name, TRUE, leaf_longname );
+      FreeEA;
+      freemem ( slide, wsize );
+      unzipfile := aResult;
+      close ( infile );
+      inuse := FALSE;
+      exit;
+    END;
+  END;
+
+  assign ( outfile, strpas(resolved_name) );
   {$push} {$I-}
   rewrite ( outfile, 1 );
   {$pop}
   err := ioresult;
   {create directories not yet in path}
-  isadir := ( out_name [ strlen ( out_name ) -1 ] in ['/','\'] );
-  IF ( err = 3 ) OR isadir THEN BEGIN  {path not found}
+  IF ( NOT use_os2_ln ) AND ( ( err = 3 ) {$ifdef unix} OR ( err = 2 ) {$endif} OR isadir ) THEN BEGIN  {path not found}
     {$push} {$I-}
     getdir ( 0, oldcurdir );
     {$pop}
@@ -2340,7 +3514,15 @@ BEGIN
     p1 := strrscan ( buf, DirSep );
     IF p1 <> NIL THEN inc ( p1 );  {pointer to filename}
     p := strtok ( buf, DirSep );
-{$ifndef unix}
+{$ifdef unix}
+    IF ( p <> NIL ) AND ( p [ 0 ] = #0 ) THEN BEGIN
+      {$push} {$I-}
+      chdir ( '/' );
+      {$pop}
+      err := ioresult;
+      p := strtok ( NIL, DirSep );
+    END;
+{$else}
     IF ( p <> NIL ) AND ( p [ 1 ] = ':' ) THEN BEGIN
       strcopy ( buf0, 'c:\' );    {set drive}
       buf0 [ 0 ] := p [ 0 ];
@@ -2377,8 +3559,22 @@ BEGIN
     {$pop}
     err := ioresult;
     IF isadir THEN BEGIN
+      aResult := unzip_Ok;
+      IF ( NOT NoRecurseDirs ) AND ( eabuf <> NIL ) AND ( easize > 0 ) THEN BEGIN
+{$IFDEF FPC}
+        IF Assigned ( ZipOS2EA ) THEN
+{$ELSE}
+        IF @ZipOS2EA <> NIL THEN
+{$ENDIF}
+          ZipOS2EA ( out_name, eabuf, easize );
+{$IFDEF OS2}
+        IF ExtractOS2EA THEN
+          aResult := SetOS2ExtendedAttributes ( out_name, TRUE, eabuf, easize );
+{$ENDIF OS2}
+      END;
+      FreeEA;
       freemem ( slide, wsize );
-      unzipfile := unzip_Ok;    {A directory -> ok}
+      unzipfile := aResult;    {A directory -> ok}
       close ( infile );
       inuse := FALSE;
       exit;
@@ -2390,6 +3586,7 @@ BEGIN
   END;
 
   IF err <> 0 THEN BEGIN
+    FreeEA;
     freemem ( slide, wsize );
     unzipfile := unzip_WriteErr;
     close ( infile );
@@ -2442,12 +3639,34 @@ BEGIN
     unzipfile := unzip_CRCErr;
     erase ( outfile );
   END ELSE BEGIN
+    IF ( eabuf <> NIL ) AND ( easize > 0 ) THEN BEGIN
+{$IFDEF FPC}
+      IF Assigned ( ZipOS2EA ) THEN
+{$ELSE}
+      IF @ZipOS2EA <> NIL THEN
+{$ENDIF}
+        ZipOS2EA ( resolved_name, eabuf, easize );
+{$IFDEF OS2}
+      IF ExtractOS2EA THEN BEGIN
+        aResult := SetOS2ExtendedAttributes ( resolved_name, FALSE, eabuf, easize );
+        IF aResult <> unzip_Ok THEN
+          unzipfile := aResult;
+      END;
+{$ENDIF OS2}
+    END;
+    IF leaf_mapped THEN BEGIN
+      SetCachedOS2LongName ( StrPas ( resolved_name ), leaf_longname );
+      aResult := ApplyOS2LongNameEA ( resolved_name, FALSE, leaf_longname );
+      IF ( aResult <> unzip_Ok ) AND ( unzipfile = unzip_Ok ) THEN
+        unzipfile := aResult;
+    END;
     filemode := 2;
     reset ( outfile );
     filemode := storefilemode;
     setftime ( outfile, timedate ); {set zipped time and date of oufile}
     close ( outfile );
   END;
+  FreeEA;
   freemem ( slide, wsize );
   inuse := FALSE;
 END;
@@ -2896,11 +4115,14 @@ VAR
     rc : integer;
     r : tziprec;
     buf,
+    checkbuf,
     thename,
     target : ARRAY [ 0..tFSize ] of AnsiChar;
     Count : integer;
     rSize, cSize : longint;
     s : string [ 255 ];
+    dummyLongName : ShortString;
+    dummyMapped : boolean;
 
 BEGIN
 {$IFDEF FPC}
@@ -2975,7 +4197,14 @@ BEGIN
            ZipReport ( Status, @ZipRec );
       END;  { start of file }
 
-      IF ( FileExists ( StrPas ( buf ) ) )
+      IF UseOS2LongNamePath AND NOT ( ZipRec.IsaDir AND NoRecurseDirs ) THEN BEGIN
+        IF ResolveOS2LongNamePath ( buf, ZipRec.IsaDir, FALSE, FALSE,
+           checkbuf, dummyLongName, dummyMapped ) <> unzip_Ok THEN
+          checkbuf [ 0 ] := #0;
+      END ELSE
+        strcopy ( checkbuf, buf );
+
+      IF ( checkbuf [ 0 ] <> #0 ) AND ( FileExists ( StrPas ( checkbuf ) ) )
       AND ( Question ( @ZipRec ) = FALSE )
       THEN BEGIN
          rc := unzip_ok;              { we are okay }
@@ -3179,18 +4408,57 @@ BEGIN
    NoRecurseDirs := DontRecurse;
 END; { SetNoRecurseDirs }
 {***************************************************************************}
+FUNCTION SetUnZipOS2EAProc ( aProc : UnzipOS2EAProc ) : Pointer;
+BEGIN
+{$IFDEF FPC}
+   SetUnZipOS2EAProc := Pointer ( ZipOS2EA );
+{$ELSE}
+   SetUnZipOS2EAProc := @ZipOS2EA;
+{$ENDIF}
+   ZipOS2EA := aProc;
+END; { SetUnZipOS2EAProc }
+{***************************************************************************}
+FUNCTION SetExtractOS2ExtendedAttributes ( Extract : Boolean ) : Boolean;
+BEGIN
+   SetExtractOS2ExtendedAttributes := ExtractOS2EA;
+   ExtractOS2EA := Extract;
+END; { SetExtractOS2ExtendedAttributes }
+{***************************************************************************}
+FUNCTION SetForceOS2LongNameEA ( Force : Boolean ) : Boolean;
+BEGIN
+   SetForceOS2LongNameEA := ForceOS2LongNameEA;
+   ForceOS2LongNameEA := Force;
+   ClearOS2LongNameCache;
+END; { SetForceOS2LongNameEA }
+{***************************************************************************}
 {***************************************************************************}
 PROCEDURE ChfUnzip_Init;
 BEGIN
    slide := NIL;       {unused}
   if inuse then; { to remove warning }
+  ea_mem_mode := FALSE;
+  ea_mem_buf := NIL;
+  ea_mem_pos := 0;
+  ea_mem_max := 0;
+  ea_mem_overflow := FALSE;
+  ea_slack_sent := FALSE;
   SetUnZipReportProc ( NIL );
   SetUnZipQuestionProc ( NIL );
+  SetUnZipOS2EAProc ( NIL );
   SetNoRecurseDirs ( FALSE );
+  SetExtractOS2ExtendedAttributes ( TRUE );
+  SetForceOS2LongNameEA ( FALSE );
 END;
 {***************************************************************************}
 {***************************************************************************}
 {***************************************************************************}
+{$IFDEF FPC}
+INITIALIZATION
+   ChfUnzip_Init;
+FINALIZATION
+   ClearOS2LongNameCache;
+{$ELSE}
 BEGIN
    ChfUnzip_Init;
+{$ENDIF}
 END.

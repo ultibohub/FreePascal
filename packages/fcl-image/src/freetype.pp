@@ -119,7 +119,7 @@ type
       destructor destroy; override;
   end;
 
-  TFontManager = class
+  TFontManager = class(TPersistent)
     private
       FTLib : PFT_Library;
       FList : TList;
@@ -139,6 +139,8 @@ type
       function GetFontId (afilename:string; anindex:integer) : integer;
       function CreateFont (afilename:string; anindex:integer) : integer;
       function GetFont (FontID:integer) : TMgrFont;
+      // Returns the font of FontID; raises FreeTypeException for an unknown ID.
+      function FontByID (FontID:integer) : TMgrFont;
       procedure GetSize (aSize, aResolution : integer);
       function CreateSize (aSize, aResolution : integer) : PMgrSize;
       procedure SetPixelSize (aSize, aResolution : integer);
@@ -193,6 +195,8 @@ Resourcestring
   sErrLoadFont = 'loading font %d from file %s';
   sErrInitializing = 'initializing FreeType';
   sErrDestroying = 'finalizing FreeType';
+  sErrInvalidFontID = 'Invalid font ID %d';
+  sErrNoCurrentFont = 'No current font';
 
 Const
   DefaultFontExtension = '.ttf';
@@ -213,6 +217,12 @@ Var
   {$ENDIF}
 
 implementation
+
+{$IFDEF DYNAMIC}
+var
+  // Serializes the first load of the FreeType library by concurrent managers.
+  LoadLock : TRTLCriticalSection;
+{$ENDIF}
 
 procedure FTError (Event:string; Err:integer);
 begin
@@ -334,8 +344,13 @@ begin
   FList := Tlist.Create;
   FPaths := TStringList.Create;
 {$IFDEF DYNAMIC}
-  if Pointer(FT_Init_FreeType)=Nil then
-    InitializeFreetype();
+  EnterCriticalSection(LoadLock);
+  try
+    if Pointer(FT_Init_FreeType)=Nil then
+      InitializeFreetype();
+  finally
+    LeaveCriticalSection(LoadLock);
+  end;
 {$ENDIF}
   r := FT_Init_FreeType(FTLib);
   if r <> 0  then
@@ -487,9 +502,18 @@ begin
     Result := nil;
 end;
 
+function TFontManager.FontByID (FontID:integer) : TMgrFont;
+begin
+  Result := GetFont(FontID);
+  if Result = nil then
+    raise FreeTypeException.CreateFmt (sErrInvalidFontID, [FontID]);
+end;
+
 procedure TFontManager.GetSize (aSize, aResolution : integer);
 var r : integer;
 begin
+  if not assigned(CurFont) then
+    raise FreeTypeException.Create (sErrNoCurrentFont);
   if not ( assigned(CurSize) and
           (CurSize^.Size = aSize) and (CurSize^.resolution = aResolution)) then
     begin
@@ -618,7 +642,7 @@ Var
   U: UnicodeString;
 
 begin
-  CurFont := GetFont(FontID);
+  CurFont := FontByID(FontID);
   InitMakeString (FontID, Size);
   U := UnicodeString(Text);
   c := length(U);
@@ -637,7 +661,7 @@ Var
   c,I : Integer;
 
 begin
-  CurFont := GetFont(FontID);
+  CurFont := FontByID(FontID);
   InitMakeString (FontID, Size);
   c := length(text);
   result := TUnicodeStringBitmaps.Create(c);
@@ -768,7 +792,7 @@ Var
   U : UnicodeString;
 
 begin
-  CurFont := GetFont(FontID);
+  CurFont := FontByID(FontID);
   InitMakeString (FontID, Size);
   U := UnicodeString(Text);
   c := length(U);
@@ -787,7 +811,7 @@ Var
   C,I : Integer;
 
 begin
-  CurFont := GetFont(FontID);
+  CurFont := FontByID(FontID);
   InitMakeString (FontID, Size);
   c := length(text);
   result := TUnicodeStringBitmaps.Create(c);
@@ -964,8 +988,13 @@ begin
 end;
 
 function TFontManager.GetFreeTypeFont (aFontID:integer) : PFT_Face;
+var f : TMgrFont;
 begin
-  result := GetFont(aFontID).font;
+  f := GetFont(aFontID);
+  if assigned(f) then
+    result := f.font
+  else
+    result := nil;
 end;
 
 { TStringBitmaps }
@@ -1074,4 +1103,12 @@ initialization
   {$ifdef WINDOWS}
   SetWindowsFontPath;
   {$endif}
+  {$IFDEF DYNAMIC}
+  InitCriticalSection(LoadLock);
+  {$ENDIF}
+
+finalization
+  {$IFDEF DYNAMIC}
+  DoneCriticalSection(LoadLock);
+  {$ENDIF}
 end.

@@ -10,9 +10,33 @@ unit utcftfont;
 interface
 
 uses sysutils, classes, types, fpcunit, testregistry, fpimage, fpimgtests,
-     fpcanvas, fpimgcanv, ftfont;
+     fpcanvas, fpimgcanv, freetype, ftfont;
 
 type
+  // Gives the tests access to the protected size selection.
+  TTestFontManager = class(TFontManager)
+  public
+    // Selects aSize at aResolution for the current font.
+    procedure SelectSize(aSize, aResolution: Integer);
+  end;
+
+  // Draws text in a loop with its own font manager, image and canvas.
+  TDrawThread = class(TThread)
+  private
+    FFile: String;
+    FSum: QWord;
+    FError: String;
+  protected
+    procedure Execute; override;
+  public
+    // Starts drawing with the font in aFile.
+    constructor Create(const aFile: String);
+    // Sum of the pixel values of every drawing.
+    property Sum: QWord read FSum;
+    // The message of the exception that ended the thread, empty if none.
+    property Error: String read FError;
+  end;
+
   TTestFreeTypeFont = class(TTestCase)
   private
     FImage: TFPMemoryImage;
@@ -22,6 +46,13 @@ type
     function InkBounds: TRect;
     // Number of distinct colours among the pixels.
     function InkColors: Integer;
+    procedure MeasureWithoutAName;
+    procedure MakeStringOfAnUnknownID;
+    procedure SelectSizeWithoutAFont;
+    // A font of the example file at size 20 using aManager.
+    function CreateFont(aManager: TFontManager): TFreeTypeFont;
+    // Draws 'Hxg' with aFont on a new white image.
+    function DrawWith(aFont: TFreeTypeFont): TFPMemoryImage;
   protected
     procedure SetUp; override;
     procedure TearDown; override;
@@ -49,9 +80,450 @@ type
     procedure TestTextRectUnderlinesThePrefix;
     procedure TestTextRectFillsAnOpaqueBackground;
     procedure TestTextFitInfoCountsTheCharactersThatFit;
+    procedure TestAFontWithoutANameIsNotBoldOrItalic;
+    procedure TestMeasuringAFontWithoutANameRaises;
+    procedure TestAnUnknownIDHasNoFace;
+    procedure TestMakeStringOfAnUnknownIDRaises;
+    procedure TestSelectingASizeWithoutAFontRaises;
+    procedure TestAnOwnManagerDrawsLikeTheGlobalOne;
+    procedure TestAnOwnManagerLeavesTheGlobalOneAlone;
+    procedure TestChangingTheManagerKeepsDrawing;
+    procedure TestChangingTheManagerOnACanvasKeepsTheMetrics;
+    procedure TestFreeingTheManagerFallsBackToTheGlobalOne;
+    procedure TestACopyKeepsTheManagerAndTheSize;
+    procedure TestThreadsWithOwnManagersDrawTheSame;
   end;
 
 implementation
+
+// The sum of the pixel values of aImage.
+function PixelSum(aImage: TFPCustomImage): QWord;
+
+var
+  lX, lY: Integer;
+  lColor: TFPColor;
+
+begin
+  Result := 0;
+  for lY := 0 to aImage.Height - 1 do
+    for lX := 0 to aImage.Width - 1 do
+      begin
+      lColor := aImage.Colors[lX, lY];
+      Result := Result + lColor.Red + lColor.Green + lColor.Blue + QWord(lX + lY) * (lColor.Red shr 8);
+      end;
+end;
+
+
+// True if aImage has a pixel that is not white.
+function HasInk(aImage: TFPCustomImage): Boolean;
+
+var
+  lX, lY: Integer;
+
+begin
+  Result := False;
+  for lY := 0 to aImage.Height - 1 do
+    for lX := 0 to aImage.Width - 1 do
+      if aImage.Colors[lX, lY].Red <> $FFFF then
+        Exit(True);
+end;
+
+
+// Draws text of several sizes with aManager and returns the pixel sum of all drawings.
+function DrawSizes(aManager: TFontManager; const aFile: String): QWord;
+
+var
+  lImage: TFPMemoryImage;
+  lCanvas: TFPImageCanvas;
+  lFont: TFreeTypeFont;
+  I: Integer;
+
+begin
+  Result := 0;
+  lImage := CreateSolidImage(120, 60, colWhite);
+  lCanvas := TFPImageCanvas.Create(lImage);
+  lFont := TFreeTypeFont.Create;
+  try
+    lFont.FontManager := aManager;
+    lCanvas.Font := lFont;
+    lFont.Name := aFile;
+    lFont.FPColor := colBlack;
+    for I := 0 to 19 do
+      begin
+      lFont.Size := 8 + I mod 7 * 3;
+      lCanvas.Brush.FPColor := colWhite;
+      lCanvas.Brush.Style := bsSolid;
+      lCanvas.FillRect(0, 0, lImage.Width, lImage.Height);
+      lCanvas.TextOut(5, 45, 'Ag' + IntToStr(I));
+      Result := Result + PixelSum(lImage);
+      end;
+  finally
+    lCanvas.Free;
+    lFont.Free;
+    lImage.Free;
+  end;
+end;
+
+
+constructor TDrawThread.Create(const aFile: String);
+
+begin
+  FFile := aFile;
+  inherited Create(False);
+end;
+
+
+procedure TDrawThread.Execute;
+
+var
+  lManager: TFontManager;
+
+begin
+  try
+    lManager := TFontManager.Create;
+    try
+      FSum := DrawSizes(lManager, FFile);
+    finally
+      lManager.Free;
+    end;
+  except
+    on E: Exception do
+      FError := E.ClassName + ': ' + E.Message;
+  end;
+end;
+
+
+procedure TTestFontManager.SelectSize(aSize, aResolution: Integer);
+
+begin
+  GetSize(aSize, aResolution);
+end;
+
+
+procedure TTestFreeTypeFont.MeasureWithoutAName;
+
+var
+  lFont: TFreeTypeFont;
+
+begin
+  lFont := TFreeTypeFont.Create;
+  try
+    FCanvas.Font := lFont;
+    FCanvas.TextWidth('x');
+  finally
+    FCanvas.Font := FFont;
+    lFont.Free;
+  end;
+end;
+
+
+procedure TTestFreeTypeFont.MakeStringOfAnUnknownID;
+
+begin
+  FontMgr.GetString(1000, AnsiString('x'), 10, 0).Free;
+end;
+
+
+procedure TTestFreeTypeFont.SelectSizeWithoutAFont;
+
+var
+  lManager: TTestFontManager;
+
+begin
+  lManager := TTestFontManager.Create;
+  try
+    lManager.SelectSize(12, 96);
+  finally
+    lManager.Free;
+  end;
+end;
+
+
+function TTestFreeTypeFont.CreateFont(aManager: TFontManager): TFreeTypeFont;
+
+begin
+  Result := TFreeTypeFont.Create;
+  Result.FontManager := aManager;
+  Result.Name := FFont.Name;
+  Result.Size := 20;
+  Result.FPColor := colBlack;
+end;
+
+
+function TTestFreeTypeFont.DrawWith(aFont: TFreeTypeFont): TFPMemoryImage;
+
+var
+  lCanvas: TFPImageCanvas;
+
+begin
+  Result := CreateSolidImage(200, 100, colWhite);
+  lCanvas := TFPImageCanvas.Create(Result);
+  try
+    lCanvas.Font := aFont;
+    lCanvas.TextOut(10, 50, 'Hxg');
+  finally
+    lCanvas.Free;
+  end;
+end;
+
+
+procedure TTestFreeTypeFont.TestAnOwnManagerDrawsLikeTheGlobalOne;
+
+var
+  lManager: TFontManager;
+  lFont: TFreeTypeFont;
+  lOwn, lGlobal: TFPMemoryImage;
+
+begin
+  lManager := TFontManager.Create;
+  lFont := nil;
+  lOwn := nil;
+  lGlobal := nil;
+  try
+    lFont := CreateFont(lManager);
+    lOwn := DrawWith(lFont);
+    lFont.FontManager := nil;
+    lGlobal := DrawWith(lFont);
+    AssertTrue('The text is drawn', HasInk(lOwn));
+    AssertImagesEqual('The text drawn with an own manager', lGlobal, lOwn);
+  finally
+    lGlobal.Free;
+    lOwn.Free;
+    lFont.Free;
+    lManager.Free;
+  end;
+end;
+
+
+procedure TTestFreeTypeFont.TestAnOwnManagerLeavesTheGlobalOneAlone;
+
+var
+  lManager: TFontManager;
+  lFont: TFreeTypeFont;
+
+begin
+  DoneEngine;
+  lManager := TFontManager.Create;
+  lFont := nil;
+  try
+    lFont := CreateFont(lManager);
+    DrawWith(lFont).Free;
+    AssertNull('Drawing with an own manager does not create the global one', FontMgr);
+  finally
+    lFont.Free;
+    lManager.Free;
+    InitEngine;
+  end;
+end;
+
+
+procedure TTestFreeTypeFont.TestChangingTheManagerKeepsDrawing;
+
+var
+  lManager1, lManager2: TFontManager;
+  lFont: TFreeTypeFont;
+  lFirst, lSecond: TFPMemoryImage;
+
+begin
+  lManager1 := TFontManager.Create;
+  lManager2 := TFontManager.Create;
+  lFont := nil;
+  lFirst := nil;
+  lSecond := nil;
+  try
+    lFont := CreateFont(lManager1);
+    lFirst := DrawWith(lFont);
+    lFont.FontManager := lManager2;
+    AssertTrue('The font uses the new manager', lFont.FontManager = lManager2);
+    lSecond := DrawWith(lFont);
+    AssertImagesEqual('The text drawn after changing the manager', lFirst, lSecond);
+  finally
+    lSecond.Free;
+    lFirst.Free;
+    lFont.Free;
+    lManager2.Free;
+    lManager1.Free;
+  end;
+end;
+
+
+procedure TTestFreeTypeFont.TestChangingTheManagerOnACanvasKeepsTheMetrics;
+
+var
+  lManager1, lManager2: TFontManager;
+  lFont: TFreeTypeFont;
+  lImage: TFPMemoryImage;
+  lCanvas: TFPImageCanvas;
+  lBefore, lAfter: TFPTextMetric;
+
+begin
+  lManager1 := TFontManager.Create;
+  lManager2 := TFontManager.Create;
+  lFont := nil;
+  lImage := nil;
+  lCanvas := nil;
+  try
+    lFont := CreateFont(lManager1);
+    lImage := CreateSolidImage(10, 10, colWhite);
+    lCanvas := TFPImageCanvas.Create(lImage);
+    lCanvas.Font := lFont;
+    AssertTrue('The font has text metrics', lCanvas.GetTextMetrics(lBefore));
+    lFont.FontManager := lManager2;
+    AssertTrue('The font has text metrics after changing the manager', lCanvas.GetTextMetrics(lAfter));
+    AssertEquals('The ascender after changing the manager', lBefore.Ascender, lAfter.Ascender);
+    AssertEquals('The font ID comes from the new manager', 0, lFont.FontID);
+  finally
+    lCanvas.Free;
+    lImage.Free;
+    lFont.Free;
+    lManager2.Free;
+    lManager1.Free;
+  end;
+end;
+
+
+procedure TTestFreeTypeFont.TestFreeingTheManagerFallsBackToTheGlobalOne;
+
+var
+  lManager: TFontManager;
+  lFont: TFreeTypeFont;
+  lFirst, lSecond: TFPMemoryImage;
+
+begin
+  lManager := TFontManager.Create;
+  lFont := nil;
+  lFirst := nil;
+  lSecond := nil;
+  try
+    lFont := CreateFont(lManager);
+    lFirst := DrawWith(lFont);
+    FreeAndNil(lManager);
+    AssertNull('The font forgets a freed manager', lFont.FontManager);
+    lSecond := DrawWith(lFont);
+    AssertImagesEqual('The text drawn with the global manager after the own one is freed', lFirst, lSecond);
+  finally
+    lSecond.Free;
+    lFirst.Free;
+    lFont.Free;
+    lManager.Free;
+  end;
+end;
+
+
+procedure TTestFreeTypeFont.TestACopyKeepsTheManagerAndTheSize;
+
+var
+  lManager: TFontManager;
+  lFont, lCopy: TFreeTypeFont;
+  lFirst, lSecond: TFPMemoryImage;
+
+begin
+  lManager := TFontManager.Create;
+  lFont := nil;
+  lCopy := nil;
+  lFirst := nil;
+  lSecond := nil;
+  try
+    lFont := CreateFont(lManager);
+    lFont.Size := 17.5;
+    lFirst := DrawWith(lFont);
+    lCopy := lFont.CopyFont as TFreeTypeFont;
+    AssertTrue('The copy uses the manager of the original', lCopy.FontManager = lManager);
+    AssertEquals('The copy has the size of the original', 17.5, lCopy.Size, 0.001);
+    lSecond := DrawWith(lCopy);
+    AssertImagesEqual('The copy draws like the original', lFirst, lSecond);
+    FreeAndNil(lManager);
+    AssertNull('The original forgets the freed manager', lFont.FontManager);
+    AssertNull('The copy forgets the freed manager', lCopy.FontManager);
+  finally
+    lSecond.Free;
+    lFirst.Free;
+    lCopy.Free;
+    lFont.Free;
+    lManager.Free;
+  end;
+end;
+
+
+procedure TTestFreeTypeFont.TestThreadsWithOwnManagersDrawTheSame;
+
+const
+  cThreads = 4;
+
+var
+  lManager: TFontManager;
+  lExpected: QWord;
+  lThreads: array[0..cThreads - 1] of TDrawThread;
+  I: Integer;
+
+begin
+  lManager := TFontManager.Create;
+  try
+    lExpected := DrawSizes(lManager, FFont.Name);
+  finally
+    lManager.Free;
+  end;
+  for I := 0 to cThreads - 1 do
+    lThreads[I] := TDrawThread.Create(FFont.Name);
+  try
+    for I := 0 to cThreads - 1 do
+      lThreads[I].WaitFor;
+    for I := 0 to cThreads - 1 do
+      begin
+      AssertEquals(Format('Thread %d ends without an exception', [I]), '', lThreads[I].Error);
+      AssertEquals(Format('Thread %d draws what one thread draws', [I]), Int64(lExpected), Int64(lThreads[I].Sum));
+      end;
+  finally
+    for I := 0 to cThreads - 1 do
+      lThreads[I].Free;
+  end;
+end;
+
+
+procedure TTestFreeTypeFont.TestAFontWithoutANameIsNotBoldOrItalic;
+
+var
+  lFont: TFreeTypeFont;
+
+begin
+  lFont := TFreeTypeFont.Create;
+  try
+    AssertFalse('A font without a name is not bold', lFont.Bold);
+    AssertFalse('A font without a name is not italic', lFont.Italic);
+  finally
+    lFont.Free;
+  end;
+end;
+
+
+procedure TTestFreeTypeFont.TestMeasuringAFontWithoutANameRaises;
+
+begin
+  AssertRaises('Measuring text in a font without a name raises', FreeTypeException, @MeasureWithoutAName);
+end;
+
+
+procedure TTestFreeTypeFont.TestAnUnknownIDHasNoFace;
+
+begin
+  AssertTrue('Font ID -1 has no face', FontMgr.GetFreeTypeFont(-1) = nil);
+  AssertTrue('A font ID past the loaded fonts has no face', FontMgr.GetFreeTypeFont(1000) = nil);
+end;
+
+
+procedure TTestFreeTypeFont.TestMakeStringOfAnUnknownIDRaises;
+
+begin
+  AssertRaises('Making a string in an unknown font raises', FreeTypeException, @MakeStringOfAnUnknownID);
+end;
+
+
+procedure TTestFreeTypeFont.TestSelectingASizeWithoutAFontRaises;
+
+begin
+  AssertRaises('Selecting a size before any font raises', FreeTypeException, @SelectSizeWithoutAFont);
+end;
+
 
 procedure TTestFreeTypeFont.SetUp;
 
@@ -75,7 +547,10 @@ begin
     FCanvas.TextWidth('x');
   except
     on E: Exception do
+      begin
+      TearDown;
       Ignore('FreeType is not available: ' + E.Message);
+      end;
   end;
 end;
 

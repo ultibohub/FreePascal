@@ -253,10 +253,11 @@ const
   { 124 } 'WASIp1threads-WASM32',
   { 125 } 'WASIp2-WASM32',
   { 126 } 'FreeBSD-powerpc64',
-  { 127 } 'Ultibo-arm',
-  { 128 } 'Ultibo-i386',
-  { 129 } 'Ultibo-x86-64',
-  { 130 } 'Ultibo-AArch64'
+  { 127 } 'Android-RiscV64',
+  { 128 } 'Ultibo-arm',
+  { 129 } 'Ultibo-i386',
+  { 130 } 'Ultibo-x86-64',
+  { 131 } 'Ultibo-AArch64'
   );
 
 const

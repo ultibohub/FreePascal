@@ -1006,11 +1006,29 @@ implementation
    {
      get the current date in a string YY/MM/DD
    }
+      const
+        SECONDS_PER_DAY=86400;
       var
         st: TSystemTime;
+        SourceDateEpoch: string;
+        UnixTimestamp: Int64;
+        DT: TDateTime;
+        Year,Month,Day: Word;
       begin
-        GetLocalTime(st);
-        getdatestr:=L0(st.Year)+'/'+L0(st.Month)+'/'+L0(st.Day);
+        SourceDateEpoch := GetEnvironmentVariable('SOURCE_DATE_EPOCH');
+
+        if Length(SourceDateEpoch) > 0 then
+        begin
+          UnixTimestamp := StrToInt64(SourceDateEpoch);
+          DT := EncodeDate(1970, 1, 1) + (UnixTimestamp div SECONDS_PER_DAY);
+          DecodeDate(DT, Year, Month, Day);
+          getdatestr := L0(Year) + '/' + L0(Month) + '/' + L0(Day);
+        end
+        else
+        begin
+          GetLocalTime(st);
+          getdatestr:=L0(st.Year)+'/'+L0(st.Month)+'/'+L0(st.Day);
+        end;
       end;
 
 
@@ -1105,9 +1123,10 @@ implementation
          end;
 {$endif openbsd}
        var
-         envstr: string;
+         envstr,
+         envvalstr: ansistring;
          envvalue: pchar;
-         i: integer;
+         i,j: sizeint;
        begin
          { Replace some macros }
          Replace(s,'$FPCVERSION',version_string);
@@ -1158,29 +1177,37 @@ implementation
 
          if not substitute_env_variables then
            exit;
-         { Replace environment variables between dollar signs }
-         i := pos('$',s);
-         while i>0 do
-          begin
-            envstr:=copy(s,i+1,length(s)-i);
-            i:=pos('$',envstr);
-            if i>0 then
-             begin
-               envstr := copy(envstr,1,i-1);
-               envvalue := GetEnvPChar(envstr);
-               if assigned(envvalue) then
-                 begin
-                 Replace(s,'$'+envstr+'$',envvalue);
-                 // Look if there is another env.var in the string
-                 i:=pos('$',s);
-                 end
-               else
-                 // if the env.var is not set, do not replace the env.variable
-                 // and stop looking for more env.var within the string
-                 i := 0;
-              FreeEnvPChar(envvalue);
-             end;
-          end;
+         { Replace environment variables between dollar signs in a single
+           left-to-right pass so expanded values are not re-expanded and
+           unset tokens do not abort expansion of later variables }
+         i:=1;
+         while i<=length(s) do
+           begin
+             if s[i]='$' then
+               begin
+                 j:=i+1;
+                 while (j<=length(s)) and (s[j]<>'$') do
+                   inc(j);
+                 if j>length(s) then
+                   break;
+                 if j>i+1 then
+                   begin
+                     envstr:=copy(s,i+1,j-i-1);
+                     envvalue:=GetEnvPChar(envstr);
+                     if assigned(envvalue) then
+                       begin
+                         envvalstr:=envvalue;
+                         FreeEnvPChar(envvalue);
+                         s:=copy(s,1,i-1)+envvalstr+copy(s,j+1,length(s)-j);
+                         inc(i,length(envvalstr));
+                         continue;
+                       end;
+                   end;
+                 i:=j+1;
+               end
+             else
+               inc(i);
+           end;
        end;
 
 

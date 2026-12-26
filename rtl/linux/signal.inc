@@ -21,8 +21,16 @@
 Const
   { For sending a signal }
 {$if defined(CPUSPARC) or defined(CPUSPARC64)}
+  SA_ONSTACK   = 1;
+  SA_RESTART   = 2;
+  SA_RESETHAND = 4;
+  SA_NOCLDSTOP = 8;
+  SA_NODEFER   = $20;
+  SA_NOCLDWAIT = $100;
   SA_SIGINFO   = $200;
-  SA_NOMASK    = $20;
+
+  SA_NOMASK    = SA_NODEFER;
+  SA_ONESHOT   = SA_RESETHAND;
 
   SIG_BLOCK   = 1;
   SIG_UNBLOCK = 2;
@@ -220,7 +228,13 @@ const
   POLL_HUP = 6; { device disconnected }
 
 const
+  { siginfo_t has 128 bytes; on 64 bit targets _sifields is 8 byte aligned and
+    starts at offset 16 instead of 12 }
+{$ifdef cpu64}
+  SI_PAD_SIZE   = ((128 div sizeof(longint)) - 4);
+{$else}
   SI_PAD_SIZE   = ((128 div sizeof(longint)) - 3);
+{$endif}
 
 type
   sigset_t = array[0..wordsinsigset-1] of cuLong;
@@ -269,7 +283,12 @@ type
                    _addr : pointer;
                 end );
               6 : ( _sigpoll : record
-                   _band : longint;
+                   { __ARCH_SI_BAND_T: long, int on sparc64 }
+{$ifdef cpusparc64}
+                   _band : cint;
+{$else}
+                   _band : clong;
+{$endif}
                    _fd : longint;
                 end );
            end;
@@ -309,11 +328,20 @@ type
     sa_resv :  array [0..0] of cint;
   end;
   {$else not mips}
+  {$if defined(cpuriscv32) or defined(cpuriscv64) or defined(cpuloongarch64)}
+  sigactionrec = record
+    sa_handler: sigactionhandler_t;
+    sa_flags: culong;
+    sa_mask: sigset_t;
+    sa_restorer: sigrestorerhandler_t; { only for source compatibility, not in the kernel's record }
+  end;
+  {$else}
   sigactionrec = record
     sa_handler: sigactionhandler_t;
     sa_flags: culong;
     sa_restorer: sigrestorerhandler_t;
     sa_mask: sigset_t;
   end;
+  {$endif}
   {$endif not mips}
 {$endif}

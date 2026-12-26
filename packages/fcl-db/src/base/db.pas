@@ -46,9 +46,13 @@ type
 {LargeInt}
   LargeInt = Int64;
   PLargeInt= ^LargeInt;
+  LargeUInt = QWord;
 
 { Auxiliary type }
   TStringFieldBuffer = Array[0..dsMaxStringSize] of AnsiChar;
+
+  // The value of a field in its DataSize bytes. The caller sets the length, or passes nil for a null value
+  TValueBuffer = TBytes;
 
 { Misc Dataset types }
 
@@ -372,7 +376,9 @@ type
     function GetAsDateTime: TDateTime; virtual;
     function GetAsExtended: Extended; virtual;
     function GetAsFloat: Double; virtual;
+    function GetAsGuid: TGUID; virtual;
     function GetAsLargeInt: Largeint; virtual;
+    function GetAsLargeUInt: LargeUInt; virtual;
     function GetAsLongint: Longint; virtual;
     function GetAsLongWord: LongWord; virtual;
     function GetAsInteger: Longint; virtual;
@@ -395,6 +401,7 @@ type
     function GetNewValue: Variant; virtual;
     function GetIsNull: Boolean; virtual;
     function GetParentComponent: TComponent; override;
+    function GetSize: Integer; virtual;
     procedure GetText(var AText: string; ADisplayText: Boolean); virtual;
     function HasParent: Boolean; override;
     procedure Notification(AComponent: TComponent; Operation: TOperation); override;
@@ -407,7 +414,9 @@ type
     procedure SetAsDateTime(AValue: TDateTime); virtual;
     procedure SetAsExtended(AValue: Extended); virtual;
     procedure SetAsFloat(AValue: Double); virtual;
+    procedure SetAsGuid(const AValue: TGUID); virtual;
     procedure SetAsLargeInt(AValue: Largeint); virtual;
+    procedure SetAsLargeUInt(AValue: LargeUInt); virtual;
     procedure SetAsLongint(AValue: Longint); virtual;
     procedure SetAsLongWord(AValue: LongWord); virtual;
     procedure SetAsInteger(AValue: Longint); virtual;
@@ -435,13 +444,16 @@ type
     procedure FocusControl;
     function GetData(Buffer: Pointer): Boolean; overload;
     function GetData(Buffer: Pointer; NativeFormat : Boolean): Boolean; overload;
+    function GetData(var Buffer: TValueBuffer; NativeFormat: Boolean = True): Boolean; overload;
     class function IsBlob: Boolean; virtual;
     function IsValidChar(InputChar: AnsiChar): Boolean; virtual;
     procedure RefreshLookupList;
     procedure SetData(Buffer: Pointer); overload;
     procedure SetData(Buffer: Pointer; NativeFormat : Boolean); overload;
+    procedure SetData(Buffer: TValueBuffer; NativeFormat: Boolean = True); overload;
     procedure SetFieldType(AValue: TFieldType); virtual;
-    procedure Validate(Buffer: Pointer);
+    procedure Validate(Buffer: Pointer); overload;
+    procedure Validate(Buffer: TValueBuffer); overload;
     property AsBCD: TBCD read GetAsBCD write SetAsBCD;
     property AsBoolean: Boolean read GetAsBoolean write SetAsBoolean;
     property AsBytes: TBytes read GetAsBytes write SetAsBytes;
@@ -449,9 +461,12 @@ type
     property AsDateTime: TDateTime read GetAsDateTime write SetAsDateTime;
     property AsExtended: Extended read GetAsExtended write SetAsExtended;
     property AsFloat: Double read GetAsFloat write SetAsFloat;
+    property AsGuid: TGUID read GetAsGuid write SetAsGuid;
     property AsLongint: Longint read GetAsLongint write SetAsLongint;
     property AsLongWord: LongWord read GetAsLongWord write SetAsLongWord;
     property AsLargeInt: LargeInt read GetAsLargeInt write SetAsLargeInt;
+    // The 64 bits of AsLargeInt without a sign
+    property AsLargeUInt: LargeUInt read GetAsLargeUInt write SetAsLargeUInt;
     property AsInteger: Longint read GetAsInteger write SetAsInteger;
     property AsSingle: Single read GetAsSingle write SetAsSingle;
     property AsString: string read GetAsString write SetAsString;
@@ -480,7 +495,7 @@ type
     property Offset: word read FOffset;
     // Position of the array element or object member definition in DataSet.FieldDefList the field is bound to, -1 for other fields
     property FieldDefListIndex: Longint read FFieldDefListIndex;
-    property Size: Integer read FSize write SetSize;
+    property Size: Integer read GetSize write SetSize;
     property Text: string read GetEditText write SetEditText;
     property ValidChars : TFieldChars read FValidChars write FValidChars;
     property Value: variant read GetAsVariant write SetAsVariant;
@@ -531,8 +546,10 @@ type
     function GetAsBoolean: Boolean; override;
     function GetAsDateTime: TDateTime; override;
     function GetAsFloat: Double; override;
+    function GetAsGuid: TGUID; override;
     function GetAsInteger: Longint; override;
     function GetAsLargeInt: Largeint; override;
+    function GetAsLargeUInt: LargeUInt; override;
     function GetAsLongWord: LongWord; override;
     function GetAsString: String; override;
     function GetAsAnsiString: AnsiString; override;
@@ -542,11 +559,14 @@ type
     function GetDefaultWidth: Longint; override;
     procedure GetText(var AText: string; ADisplayText: Boolean); override;
     function GetValue(out AValue: RawByteString): Boolean;
+    procedure SetAsBCD(const AValue: TBCD); override;
     procedure SetAsBoolean(AValue: Boolean); override;
     procedure SetAsDateTime(AValue: TDateTime); override;
     procedure SetAsFloat(AValue: Double); override;
+    procedure SetAsGuid(const AValue: TGUID); override;
     procedure SetAsInteger(AValue: Longint); override;
     procedure SetAsLargeInt(AValue: Largeint); override;
+    procedure SetAsLargeUInt(AValue: LargeUInt); override;
     procedure SetAsLongWord(AValue: LongWord); override;
     procedure SetAsString(const AValue: String); override;
     procedure SetAsAnsiString(const AValue: AnsiString); override;
@@ -731,6 +751,13 @@ type
   published
     property MaxValue: LongWord read FMaxValue write SetMaxValue default 0;
     property MinValue: LongWord read FMinValue write SetMinValue default 0;
+  end;
+
+{ TUnsignedAutoIncField }
+
+  TUnsignedAutoIncField = class(TLongWordField)
+  public
+    constructor Create(AOwner: TComponent); override;
   end;
 
 { TLargeintField }
@@ -967,6 +994,7 @@ type
   protected
     class procedure CheckTypeSize(AValue: Longint); override;
     function GetAsBytes: TBytes; override;
+    function GetAsGuid: TGUID; override;
     function GetAsUnicodeString: Unicodestring; override;
     function GetAsAnsiString: Ansistring; override;
     function GetAsVariant: Variant; override;
@@ -974,6 +1002,7 @@ type
     function GetAsString : String; override;
     Procedure SetAsString(const S : String); override;
     procedure SetAsBytes(const AValue: TBytes); override;
+    procedure SetAsGuid(const AValue: TGUID); override;
     procedure SetAsAnsiString(const AValue: ansistring); override;
     procedure SetAsUnicodeString(const AValue: unicodestring); override;
     procedure SetVarValue(const AValue: Variant); override;
@@ -1217,12 +1246,8 @@ type
   protected
     class procedure CheckTypeSize(AValue: Longint); override;
     function GetDefaultWidth: Longint; override;
-
-    function GetAsGuid: TGUID;
-    procedure SetAsGuid(const AValue: TGUID);
   public
     constructor Create(AOwner: TComponent); override;
-    property AsGuid: TGUID read GetAsGuid write SetAsGuid;
   end;
 
 { TObjectField }
@@ -1267,6 +1292,9 @@ type
 { TADTField }
 
   TADTField = class(TObjectField)
+  protected
+    // The number of child fields, with those of child ADT fields
+    function GetSize: Integer; override;
   public
     constructor Create(AOwner: TComponent); override;
   end;
@@ -1534,6 +1562,7 @@ type
     Function GetAsCurrency: Currency;
     Function GetAsDateTime: TDateTime;
     Function GetAsFloat: Double;
+    Function GetAsGuid: TGUID;
     Function GetAsInteger: Longint;
     Function GetAsLargeInt: LargeInt;
     Function GetAsLongWord: LongWord;
@@ -1558,6 +1587,7 @@ type
     Procedure SetAsDate(const AValue: TDateTime);
     Procedure SetAsDateTime(const AValue: TDateTime);
     Procedure SetAsFloat(const AValue: Double);
+    Procedure SetAsGuid(const AValue: TGUID);
     Procedure SetAsInteger(AValue: Longint);
     Procedure SetAsLargeInt(AValue: LargeInt);
     Procedure SetAsLongWord(AValue: LongWord);
@@ -1600,6 +1630,7 @@ type
     Property AsDate : TDateTime read GetAsDateTime write SetAsDate;
     Property AsDateTime : TDateTime read GetAsDateTime write SetAsDateTime;
     Property AsFloat : Double read GetAsFloat write SetAsFloat;
+    Property AsGuid : TGUID read GetAsGuid write SetAsGuid;
     Property AsInteger : LongInt read GetAsInteger write SetAsInteger;
     Property AsLargeInt : LargeInt read GetAsLargeInt write SetAsLargeInt;
     Property AsLongWord: LongWord read GetAsLongWord write SetAsLongWord;
@@ -1851,6 +1882,8 @@ type
     FNestedDataSetClass: TDataSetClass;
     FParentUpdateCount: Integer;
     Procedure DoInsertAppend(DoAppend : Boolean);
+    // Gives up the edited record and returns to browse state; does not call BeforeCancel and AfterCancel
+    procedure AbandonRecord;
     function GetNestedDataSets: TFPList;
     procedure OpenNestedDataSets;
     procedure CloseNestedDataSets;
@@ -2040,10 +2073,17 @@ type
     constructor Create(AOwner: TComponent); override;
     destructor Destroy; override;
     function ActiveBuffer: TRecordBuffer;
+    // Fills List with the datasets that are linked to this one as details, from the last data source and link to the first
+    procedure GetDetailDataSets(List: TList); virtual;
     function GetFieldData(Field: TField; Buffer: Pointer): Boolean; overload; virtual;
     function GetFieldData(Field: TField; Buffer: Pointer; NativeFormat: Boolean): Boolean; overload; virtual;
     procedure SetFieldData(Field: TField; Buffer: Pointer); overload; virtual;
     procedure SetFieldData(Field: TField; Buffer: Pointer; NativeFormat: Boolean); overload; virtual;
+    // These call the methods above, which a dataset has to override. A TField calls the ones with NativeFormat
+    function GetFieldData(Field: TField; var Buffer: TValueBuffer): Boolean; overload; virtual;
+    function GetFieldData(Field: TField; var Buffer: TValueBuffer; NativeFormat: Boolean): Boolean; overload; virtual;
+    procedure SetFieldData(Field: TField; Buffer: TValueBuffer); overload; virtual;
+    procedure SetFieldData(Field: TField; Buffer: TValueBuffer; NativeFormat: Boolean); overload; virtual;
     procedure Append;
     procedure AppendRecord(const Values: array of const);
     function BookmarkValid(ABookmark: TBookmark): Boolean; virtual;
@@ -2081,7 +2121,7 @@ type
     procedure Last;
     function Locate(const KeyFields: string; const KeyValues: Variant; Options: TLocateOptions) : boolean; virtual;
     function Lookup(const KeyFields: string; const KeyValues: Variant; const ResultFields: string): Variant; virtual;
-    function MoveBy(Distance: Longint): Longint;
+    function MoveBy(Distance: Longint): Longint; virtual;
     procedure Next;
     procedure Open;
     procedure Post; virtual;

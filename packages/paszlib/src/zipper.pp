@@ -42,6 +42,7 @@ Const
   LOCAL_FILE_HEADER_SIGNATURE                = $04034B50;
   CENTRAL_FILE_HEADER_SIGNATURE              = $02014B50;
   ZIP64_HEADER_ID                            = $0001;
+  OS2_EXTRA_FIELD_ID                         = $0009;
   // infozip unicode path
   INFOZIP_UNICODE_PATH_ID                    = $7075;
   EFS_LANGUAGE_ENCODING_FLAG                 = $800;
@@ -113,6 +114,12 @@ Type
      Compressed_Size        :  QWord; //Compressed data
      Relative_Hdr_Offset    :  QWord; //Offset that leads to local header record
      Disk_Start_Number      :  LongWord; //on which disk this file starts
+   end;
+
+   OS2_Extra_Field_Header_Type = Packed Record
+     Uncompressed_Size      :  LongWord; { BSize: uncompressed FEA2LIST size }
+     Compress_Method        :  Word;     { CType: compression method }
+     Crc32                  :  LongWord; { EACRC: CRC-32 of uncompressed FEA2LIST }
    end;
 
   { Define the Central Directory record types }
@@ -510,15 +517,18 @@ Type
     FCompressedSize: QWord;
     FCompressMethod: Word;
     FCRC32: LongWord;
+    FOS2EASize: LongWord;
   Public
     Property BitFlags : Word Read FBitFlags;
     Property CompressMethod : Word Read FCompressMethod;
     Property CompressedSize : QWord Read FCompressedSize;
     property CRC32: LongWord read FCRC32 write FCRC32;
+    Property OS2EASize : LongWord Read FOS2EASize;
   end;
 
   TOnCustomStreamEvent = Procedure(Sender : TObject; var AStream : TStream; AItem : TFullZipFileEntry) of object;
   TCustomInputStreamEvent = Procedure(Sender: TObject; var AStream: TStream) of object;
+  TOnOS2ExtendedAttributesEvent = Procedure(Sender : TObject; AItem : TFullZipFileEntry; Const AData : TBytes) of object;
 
   { TFullZipFileEntries }
 
@@ -538,6 +548,7 @@ Type
     FOnCreateStream: TOnCustomStreamEvent;
     FOnDoneStream: TOnCustomStreamEvent;
     FOnOpenInputStream: TCustomInputStreamEvent;
+    FOnOS2ExtendedAttributes: TOnOS2ExtendedAttributesEvent;
     FUnZipping  : Boolean;
     FBufSize    : LongWord;
     FFileName   : RawByteString;         { Name of resulting Zip file                 }
@@ -547,10 +558,13 @@ Type
     FFiles      : TStrings;
     FUseUTF8    : Boolean;
     FFlat       : Boolean;
+    FAllowUnsafePaths : Boolean;
     FConvertBackslashes : Boolean;
+    FExtractOS2ExtendedAttributes : Boolean;
     FZipStream  : TStream;     { I/O file variables                         }
     LocalHdr    : Local_File_Header_Type; //Local header, before compressed file data
     LocalZip64Fld   : Zip64_Extended_Info_Field_Type; //header is in LocalZip64ExtHdr
+    FLocalOS2EA : TBytes;
     CentralHdr  : Central_File_Header_Type;
     FTotPos     : Int64;
     FTotSize    : Int64;
@@ -564,6 +578,14 @@ Type
     function CalcTotalSize(AllFiles: Boolean): Int64;
     function IsMatch(I: TFullZipFileEntry): Boolean;
     function EntryName(const aName: RawByteString; aOS: Byte): RawByteString;
+    procedure ReadOS2ExtendedAttributes(Item: TFullZipFileEntry; ADataSize: Word; AExtraEndPos: Int64);
+    procedure CheckSafePath(Item: TFullZipFileEntry; const aRelativeName: RawByteString);
+    {$IFDEF UNIX}
+    procedure CheckSafeLinkTarget(Item: TFullZipFileEntry; const aRelativeName, aTarget: RawByteString);
+    {$ENDIF}
+    {$IFDEF OS2}
+    procedure SetOS2ExtendedAttributes(const AFileName: RawByteString; AIsDirectory: Boolean; const AData: TBytes);
+    {$ENDIF}
   Protected
     Procedure OpenInput;
     Procedure CloseOutput(Item : TFullZipFileEntry; var OutStream: TStream);
@@ -617,6 +639,7 @@ Type
     Property OnProgressEx : TProgressEventEx Read FOnProgressEx Write FOnProgressEx;
     Property OnStartFile : TOnStartFileEvent Read FOnStartFile Write FOnStartFile;
     Property OnEndFile : TOnEndOfFileEvent Read FOnEndOfFile Write FOnEndOfFile;
+    Property OnOS2ExtendedAttributes : TOnOS2ExtendedAttributesEvent Read FOnOS2ExtendedAttributes Write FOnOS2ExtendedAttributes;
     Property FileName : RawByteString Read FFileName Write SetFileName;
     Property OutputPath : RawByteString Read FOutputPath Write SetOutputPath;
     Property FileComment: AnsiString Read FFileComment;
@@ -624,8 +647,11 @@ Type
     Property Entries : TFullZipFileEntries Read FEntries;
     Property UseUTF8 : Boolean Read FUseUTF8 Write FUseUTF8;
     Property Flat : Boolean Read FFlat Write FFlat; // enable flat extraction, like -j when using unzip
+    // Extract entries whose path or link target leads outside OutputPath, or that pass through a symbolic link.
+    Property AllowUnsafePaths : Boolean Read FAllowUnsafePaths Write FAllowUnsafePaths;
     // Replace \ with / in names of entries created on FAT, NTFS, HPFS or VFAT hosts
     Property ConvertBackslashes : Boolean Read FConvertBackslashes Write FConvertBackslashes;
+    Property ExtractOS2ExtendedAttributes : Boolean Read FExtractOS2ExtendedAttributes Write FExtractOS2ExtendedAttributes;
     Property Terminated : Boolean Read FTerminated;
   end;
 
@@ -634,10 +660,23 @@ Type
 Implementation
 
 {$IFDEF FPC_DOTTEDUNITS}
-uses System.RtlConsts;
+uses
+  {$IFDEF OS2}
+  OS2Api.DosCalls,
+  {$ENDIF}
+  System.RtlConsts;
 {$ELSE FPC_DOTTEDUNITS}
-uses rtlconsts;
+uses
+  {$IFDEF OS2}
+  DosCalls,
+  {$ENDIF}
+  rtlconsts;
 {$ENDIF FPC_DOTTEDUNITS}
+
+{$IFDEF OS2}
+type
+  TDateTime = System.TDateTime;
+{$ENDIF}
 
 ResourceString
   SErrBufsizeChange = 'Changing buffer size is not allowed while (un)zipping.';
@@ -655,11 +694,17 @@ ResourceString
   SErrNoStream = 'No stream is opened.';
   SErrEncryptionNotSupported = 'Cannot unzip item "%s": encryption is not supported.';
   SErrPatchSetNotSupported = 'Cannot unzip item "%s": patch sets are not supported.';
+  SErrUnsafePath = 'Cannot unzip item "%s": its path leads outside the output directory.';
+  SErrPathThroughLink = 'Cannot unzip item "%s": its path passes through the symbolic link "%s".';
+  SErrUnsafeLinkTarget = 'Cannot unzip item "%s": its link target "%s" leads outside the output directory.';
+  SErrInvalidOS2EA = 'Invalid OS/2 extended attributes in %s.';
+  SErrSetOS2EA = 'Failed to set OS/2 extended attributes for "%s" (OS/2 error %d).';
 
 const
   ZIPBITFLAG_ENCRYPTION       = 1;
   ZIPBITFLAG_SIZE_IN_DATADESC = 1 shl 3;
   ZIPBITFLAG_PATCH_SET        = 1 shl 5;
+  MAX_OS2_EA_SIZE             = 256 * 1024;
 
 { ---------------------------------------------------------------------
     Auxiliary
@@ -762,6 +807,16 @@ begin
     Result.Compressed_Size := SwapEndian(Compressed_Size);
     Result.Relative_Hdr_Offset := SwapEndian(Relative_Hdr_Offset);
     Result.Disk_Start_Number := SwapEndian(Disk_Start_Number);
+  end;
+end;
+
+function SwapOS2EFH(const Values: OS2_Extra_Field_Header_Type): OS2_Extra_Field_Header_Type;
+begin
+  with Values do
+  begin
+    Result.Uncompressed_Size := SwapEndian(Uncompressed_Size);
+    Result.Compress_Method := SwapEndian(Compress_Method);
+    Result.Crc32 := SwapEndian(Crc32);
   end;
 end;
 
@@ -923,15 +978,69 @@ begin
       Result := Result or UNIX_FILE;
 end;
 
-function CRC32Str(const s:AnsiString):DWord;
+function CRC32Buf(ABuf: Pointer; ASize: SizeInt): DWord;
 var
-  i:Integer;
+  i: SizeInt;
+  p: PByte;
 begin
   Result:=$FFFFFFFF;
-  if Length(S)>0 then
-    for i:=1 to Length(s) do
-      Result:=Crc_32_Tab[Byte(Result XOR LongInt(s[i]))] XOR ((Result SHR 8) AND $00FFFFFF);
+  p:=PByte(ABuf);
+  for i:=0 to ASize-1 do
+    begin
+    Result:=Crc_32_Tab[Byte(Result xor p^)] xor ((Result shr 8) and $00FFFFFF);
+    Inc(p);
+    end;
   Result:=not Result;
+end;
+
+function CRC32Str(const s:AnsiString):DWord;
+begin
+  if Length(s)>0 then
+    Result:=CRC32Buf(@s[1],Length(s))
+  else
+    Result:=0;
+end;
+
+{ Validate a 32-bit OS/2 FEA2LIST buffer in little-endian layout }
+function ValidateOS2FEA2List(const AData: TBytes): Boolean;
+var
+  cbList, Offset, NextOff, EntryMinSize: LongWord;
+  NameLen: Byte;
+  ValLen: Word;
+begin
+  Result:=False;
+  if Length(AData)<SizeOf(LongWord) then
+    Exit;
+  cbList:=LEtoN(Unaligned(PLongWord(@AData[0])^));
+  if (cbList<SizeOf(LongWord)) or (cbList>LongWord(Length(AData))) then
+    Exit;
+  if cbList=SizeOf(LongWord) then
+    begin
+    Result:=True;
+    Exit;
+    end;
+  Offset:=SizeOf(LongWord);
+  while True do
+    begin
+    if cbList-Offset<8 then
+      Exit;
+    NextOff:=LEtoN(Unaligned(PLongWord(@AData[Offset])^));
+    NameLen:=AData[Offset+5];
+    if NameLen=0 then
+      Exit;
+    ValLen:=LEtoN(Unaligned(PWord(@AData[Offset+6])^));
+    EntryMinSize:=8+LongWord(NameLen)+1+LongWord(ValLen);
+    if EntryMinSize>cbList-Offset then
+      Exit;
+    if AData[Offset+8+NameLen]<>0 then
+      Exit;
+    if NextOff=0 then
+      Break;
+    if (NextOff<EntryMinSize) or (NextOff>=cbList-Offset) then
+      Exit;
+    Inc(Offset,NextOff);
+    end;
+  Result:=True;
 end;
 
 { ---------------------------------------------------------------------
@@ -2265,13 +2374,12 @@ Begin
     they're not valid in Windows file names anyway.
   }
   OldDirectorySeparators:=AllowDirectorySeparators;
-  {$ifdef Windows}
-  // Explicitly allow / and \ regardless of what Windows supports
-  AllowDirectorySeparators:=['\','/'];
-  {$else}
+  if DirectorySeparator = '\' then
+  // Explicitly allow / and \ regardless of what the underlying OS supports
+   AllowDirectorySeparators:=['\','/']
+  else
   // Follow the standard: only allow / regardless of actual separator on OS
-  AllowDirectorySeparators:=['/'];
-  {$endif}
+   AllowDirectorySeparators:=['/'];
   Path:=ExtractFilePath(OutFileName);
   OutStream:=Nil;
   If Assigned(FOnCreateStream) then
@@ -2318,6 +2426,122 @@ Begin
 end;
 
 
+procedure TUnZipper.ReadOS2ExtendedAttributes(Item: TFullZipFileEntry; ADataSize: Word; AExtraEndPos: Int64);
+var
+  OS2Hdr: OS2_Extra_Field_Header_Type;
+  CompSize: Word;
+  EAData: TBytes;
+  CompStream: TMemoryStream;
+  DecompStream: TDeCompressionStream;
+  TotalRead: LongWord;
+  Count: LongInt;
+  ExtraByte: Byte;
+begin
+  if (ADataSize<SizeOf(OS2Hdr)) or (FZipStream.Position+ADataSize>AExtraEndPos) then
+    raise EZipError.CreateFmt(SErrInvalidOS2EA,[Item.ArchiveFileName]);
+  FZipStream.ReadBuffer(OS2Hdr,SizeOf(OS2Hdr));
+{$IFDEF FPC_BIG_ENDIAN}
+  OS2Hdr:=SwapOS2EFH(OS2Hdr);
+{$ENDIF}
+  Item.FOS2EASize:=OS2Hdr.Uncompressed_Size;
+  CompSize:=ADataSize-SizeOf(OS2Hdr);
+  if OS2Hdr.Uncompressed_Size=0 then
+    begin
+    if (CompSize<>0) or (OS2Hdr.Crc32<>0) then
+      raise EZipError.CreateFmt(SErrInvalidOS2EA,[Item.ArchiveFileName]);
+    FLocalOS2EA:=nil;
+    Exit;
+    end;
+  if OS2Hdr.Uncompressed_Size>MAX_OS2_EA_SIZE then
+    raise EZipError.CreateFmt(SErrInvalidOS2EA,[Item.ArchiveFileName]);
+  SetLength(EAData,OS2Hdr.Uncompressed_Size);
+  case OS2Hdr.Compress_Method of
+    0:
+      begin
+      if CompSize<>OS2Hdr.Uncompressed_Size then
+        raise EZipError.CreateFmt(SErrInvalidOS2EA,[Item.ArchiveFileName]);
+      FZipStream.ReadBuffer(EAData[0],CompSize);
+      end;
+    8:
+      begin
+      if CompSize=0 then
+        raise EZipError.CreateFmt(SErrInvalidOS2EA,[Item.ArchiveFileName]);
+      CompStream:=TMemoryStream.Create;
+      try
+        CompStream.SetSize(CompSize);
+        FZipStream.ReadBuffer(CompStream.Memory^,CompSize);
+        CompStream.Position:=0;
+        DecompStream:=TDeCompressionStream.Create(CompStream,True);
+        try
+          TotalRead:=0;
+          try
+            while TotalRead<OS2Hdr.Uncompressed_Size do
+              begin
+              Count:=DecompStream.Read(EAData[TotalRead],OS2Hdr.Uncompressed_Size-TotalRead);
+              if Count<=0 then
+                Break;
+              Inc(TotalRead,Count);
+              end;
+            if (TotalRead<>OS2Hdr.Uncompressed_Size) or (DecompStream.Read(ExtraByte,1)<>0) then
+              raise EZipError.CreateFmt(SErrInvalidOS2EA,[Item.ArchiveFileName]);
+          except
+            on EZLibError do
+              raise EZipError.CreateFmt(SErrInvalidOS2EA,[Item.ArchiveFileName]);
+          end;
+        finally
+          DecompStream.Free;
+        end;
+      finally
+        CompStream.Free;
+      end;
+      end;
+  else
+    raise EZipError.CreateFmt(SErrUnsupportedCompressionFormat,[OS2Hdr.Compress_Method]);
+  end;
+  if CRC32Buf(@EAData[0],Length(EAData))<>OS2Hdr.Crc32 then
+    raise EZipError.CreateFmt(SErrInvalidCRC,[Item.ArchiveFileName]);
+  if not ValidateOS2FEA2List(EAData) then
+    raise EZipError.CreateFmt(SErrInvalidOS2EA,[Item.ArchiveFileName]);
+  FLocalOS2EA:=EAData;
+end;
+
+{$IFDEF OS2}
+procedure TUnZipper.SetOS2ExtendedAttributes(const AFileName: RawByteString; AIsDirectory: Boolean; const AData: TBytes);
+var
+  SystemPath: RawByteString;
+  Len: SizeInt;
+  EAOp: {$IFDEF FPC_DOTTEDUNITS}OS2Api.{$ENDIF}DosCalls.TEAOp2;
+  RC: Cardinal;
+begin
+{$IFDEF EMX}
+  if os_mode<>osOS2 then
+    Exit;
+{$ENDIF}
+  if (Length(AData)<=SizeOf(LongWord)) or (LEtoN(PLongWord(@AData[0])^)<=SizeOf(LongWord)) then
+    Exit;
+  SystemPath:=ToSingleByteFileSystemEncodedFileName(AFileName);
+  if AIsDirectory then
+    begin
+    Len:=Length(SystemPath);
+    if (Len>1) and (SystemPath[Len] in ['\','/']) and
+       not ((Len=3) and (SystemPath[2]=':')) then
+      SetLength(SystemPath,Len-1);
+    end;
+  if SystemPath='' then
+    Exit;
+  EAOp.fpGEA2List:=nil;
+  EAOp.fpFEA2List:={$IFDEF FPC_DOTTEDUNITS}OS2Api.{$ENDIF}DosCalls.PFEA2List(@AData[0]);
+  EAOp.oError:=0;
+  RC:={$IFDEF FPC_DOTTEDUNITS}OS2Api.{$ENDIF}DosCalls.DosSetPathInfo(
+    PAnsiChar(SystemPath),
+    {$IFDEF FPC_DOTTEDUNITS}OS2Api.{$ENDIF}DosCalls.ilQueryEASize,
+    {$IFDEF FPC_DOTTEDUNITS}OS2Api.{$ENDIF}DosCalls.PFileStatus(@EAOp),
+    SizeOf(EAOp),0);
+  if RC<>0 then
+    raise EZipError.CreateFmt(SErrSetOS2EA,[AFileName,RC]);
+end;
+{$ENDIF}
+
 procedure TUnZipper.ReadZipHeader(Item: TFullZipFileEntry; out AMethod: Word);
 Var
   S : RawByteString;
@@ -2329,6 +2553,7 @@ Var
   Infozip_Unicode_Path_Ver:Byte;
   Infozip_Unicode_Path_CRC32:DWord;
 Begin
+  FLocalOS2EA:=nil;
   FZipStream.Seek(Item.HdrPos,soBeginning);
   FZipStream.ReadBuffer(LocalHdr,SizeOf(LocalHdr));
 {$IFDEF FPC_BIG_ENDIAN}
@@ -2359,7 +2584,7 @@ Begin
         begin
         SavePos := FZipStream.Position;
         if (LocalHdr.Extra_Field_Length>=SizeOf(ExtraFieldHdr)) then
-          while FZipStream.Position<SavePos+LocalHdr.Extra_Field_Length do
+          while FZipStream.Position+SizeOf(ExtraFieldHdr)<=SavePos+LocalHdr.Extra_Field_Length do
             begin
             FZipStream.ReadBuffer(ExtraFieldHdr, SizeOf(ExtraFieldHdr));
           {$IFDEF FPC_BIG_ENDIAN}
@@ -2395,6 +2620,13 @@ Begin
                 end
               else
                 FZipStream.Seek(ExtraFieldHdr.Data_Size-1,soFromCurrent);
+              end
+            else if ExtraFieldHdr.Header_ID=OS2_EXTRA_FIELD_ID then
+              begin
+              if FExtractOS2ExtendedAttributes or Assigned(FOnOS2ExtendedAttributes) then
+                ReadOS2ExtendedAttributes(Item, ExtraFieldHdr.Data_Size, SavePos+LocalHdr.Extra_Field_Length)
+              else
+                FZipStream.Seek(ExtraFieldHdr.Data_Size,soFromCurrent);
               end
             else
               FZipStream.Seek(ExtraFieldHdr.Data_Size,soFromCurrent);
@@ -2569,6 +2801,7 @@ Var
   // infozip unicode path
   Infozip_unicode_path_ver : byte; // always 1
   Infozip_unicode_path_crc32 : DWord;
+  OS2EASize : LongWord;
 Begin
   FindEndHeaders(EndHdr, EndHdrPos,
     EndZip64Hdr, EndZip64HdrPos);
@@ -2641,7 +2874,7 @@ Begin
       // Go through any extra fields and extract any zip64 info
       if Extra_Field_Length>0 then
         begin
-        while (FZipStream.Position<SavePos+Extra_Field_Length) do
+        while (FZipStream.Position+SizeOf(ExtraFieldHeader)<=SavePos+Extra_Field_Length) do
           begin
           FZipStream.ReadBuffer(ExtraFieldHeader, SizeOf(ExtraFieldHeader));
         {$IFDEF FPC_BIG_ENDIAN}
@@ -2686,12 +2919,31 @@ Begin
             else
               FZipStream.Seek(ExtraFieldHeader.Data_Size-1,soFromCurrent);
             end
+          else if ExtraFieldHeader.Header_ID = OS2_EXTRA_FIELD_ID then
+            begin
+            if FZipStream.Position+ExtraFieldHeader.Data_Size>SavePos+Extra_Field_Length then
+              Break;
+            if ExtraFieldHeader.Data_Size>=SizeOf(OS2EASize) then
+              begin
+              FZipStream.ReadBuffer(OS2EASize,SizeOf(OS2EASize));
+              {$IFDEF FPC_BIG_ENDIAN}
+              OS2EASize:=SwapEndian(OS2EASize);
+              {$ENDIF}
+              NewNode.FOS2EASize:=OS2EASize;
+              if ExtraFieldHeader.Data_Size>SizeOf(OS2EASize) then
+                FZipStream.Seek(ExtraFieldHeader.Data_Size-SizeOf(OS2EASize),soFromCurrent);
+              end
+            else
+              FZipStream.Seek(ExtraFieldHeader.Data_Size,soFromCurrent);
+            end
           else
             begin
               // Read past non-Zip64 extra field
               FZipStream.Seek(ExtraFieldHeader.Data_Size,soFromCurrent);
             end;
           end;
+        if FZipStream.Position<SavePos+Extra_Field_Length then
+          FZipStream.Seek(SavePos+Extra_Field_Length-FZipStream.Position,soFromCurrent);
         end;
       // Move past extra fields and file comment to next header
       if File_Comment_Length > 0 then
@@ -2722,6 +2974,7 @@ Var
   LinkTargetStream: TStringStream;
 {$endif}
   OutputFileName: RawByteString;
+  RelativeName: RawByteString;
   FOutStream: TStream;
   IsLink: Boolean;
   IsCustomStream: Boolean;
@@ -2733,6 +2986,11 @@ Var
   Var
     Attrs : Longint;
   begin
+    {$IFDEF OS2}
+    { Set OS/2 extended attributes before timestamps and read-only attributes }
+    if FExtractOS2ExtendedAttributes and (Length(FLocalOS2EA)>0) then
+      SetOS2ExtendedAttributes(OutputFileName, Item.IsDirectory, FLocalOS2EA);
+    {$ENDIF}
     // set attributes
     FileSetDate(OutputFileName, DateTimeToFileDate(Item.DateTime));
     if (Item.Attributes <> 0) then
@@ -2819,6 +3077,7 @@ Var
       begin
       if Flat then
         OutputFileName:=ExtractFileName(OutputFileName);
+      RelativeName:=OutputFileName;
       if (FOutputPath<>'') then
         begin
         // Do not use IncludeTrailingPathdelimiter
@@ -2831,75 +3090,169 @@ Begin
   IsOpenedHere:=FZipStream = nil;
   if IsOpenedHere then
     OpenInput;
-
-  ReadZipHeader(Item, ZMethod);
-  if (Item.BitFlags and ZIPBITFLAG_ENCRYPTION)<>0 then
-    Raise EZipError.CreateFmt(SErrEncryptionNotSupported,[Item.ArchiveFileName]);
-  if (Item.BitFlags and ZIPBITFLAG_PATCH_SET)<>0 then
-    Raise EZipError.CreateFmt(SErrPatchSetNotSupported,[Item.ArchiveFileName]);
-  // Normalize output filename to conventions of target platform.
-  // Zip file always has / path separators
-  IsCustomStream := Assigned(FOnCreateStream);
-  GetOutputFileName;
-  IsLink := Item.IsLink;
+  Try
+    ReadZipHeader(Item, ZMethod);
+    if (Item.BitFlags and ZIPBITFLAG_ENCRYPTION)<>0 then
+      Raise EZipError.CreateFmt(SErrEncryptionNotSupported,[Item.ArchiveFileName]);
+    if (Item.BitFlags and ZIPBITFLAG_PATCH_SET)<>0 then
+      Raise EZipError.CreateFmt(SErrPatchSetNotSupported,[Item.ArchiveFileName]);
+    // Normalize output filename to conventions of target platform.
+    // Zip file always has / path separators
+    IsCustomStream := Assigned(FOnCreateStream);
+    GetOutputFileName;
+    if not (IsCustomStream or FAllowUnsafePaths) then
+      CheckSafePath(Item,RelativeName);
+    IsLink := Item.IsLink;
 {$IFNDEF UNIX}
-  if IsLink and Not IsCustomStream then
-    begin
-    {$warning TODO: Implement symbolic link creation for non-unix, e.g.
-    Windows NTFS}
-    IsLink := False;
-    end;
+    if IsLink and Not IsCustomStream then
+      begin
+      {$warning TODO: Implement symbolic link creation for non-unix, e.g.
+      Windows NTFS}
+      IsLink := False;
+      end;
 {$ENDIF}
-  if IsCustomStream then
-    begin
-    try
-      OpenOutput(OutputFileName, FOutStream, Item);
-      if (IsLink = False) and (Item.IsDirectory = False) then
-        DoUnzip(FOutStream);
-    Finally
-      CloseOutput(Item, FOutStream);
-    end;
-    end
-  else
-    begin
-    Complete:=True;
-    if IsLink then
-      begin
-      {$IFDEF UNIX}
-        LinkTargetStream := TStringStream.Create('');
-        try
-          Complete:=DoUnzip(LinkTargetStream);
-          if Complete then
-            fpSymlink(PAnsiChar(LinkTargetStream.DataString), PAnsiChar(OutputFileName));
-        finally
-          LinkTargetStream.Free;
-        end;
-      {$ENDIF}
-      end
-    else if Item.IsDirectory then
-      begin
-        if (NOT Flat) then ForceDirectories(OutputFileName);
-      end
-    else
+    if IsCustomStream then
       begin
       Complete:=False;
       try
         OpenOutput(OutputFileName, FOutStream, Item);
-        Complete:=DoUnzip(FOutStream);
+        if (IsLink = False) and (Item.IsDirectory = False) then
+          Complete:=DoUnzip(FOutStream)
+        else
+          Complete:=True;
       Finally
         CloseOutput(Item, FOutStream);
       end;
-      // remove the partially written file of a terminated extraction
-      if not Complete then
-        DeleteFile(OutputFileName);
+      if Complete and (Length(FLocalOS2EA)>0) and Assigned(FOnOS2ExtendedAttributes) then
+        FOnOS2ExtendedAttributes(Self, Item, FLocalOS2EA);
+      end
+    else
+      begin
+      Complete:=True;
+      if IsLink then
+        begin
+        {$IFDEF UNIX}
+          LinkTargetStream := TStringStream.Create('');
+          try
+            Complete:=DoUnzip(LinkTargetStream);
+            if Complete and not FAllowUnsafePaths then
+              CheckSafeLinkTarget(Item,RelativeName,LinkTargetStream.DataString);
+            if Complete then
+              begin
+              if ExtractFilePath(OutputFileName)<>'' then
+                ForceDirectories(ExtractFilePath(OutputFileName));
+              fpSymlink(PAnsiChar(LinkTargetStream.DataString), PAnsiChar(OutputFileName));
+              end;
+          finally
+            LinkTargetStream.Free;
+          end;
+        {$ENDIF}
+        end
+      else if Item.IsDirectory then
+        begin
+          if (NOT Flat) then ForceDirectories(OutputFileName);
+        end
+      else
+        begin
+        Complete:=False;
+        try
+          OpenOutput(OutputFileName, FOutStream, Item);
+          Complete:=DoUnzip(FOutStream);
+        Finally
+          CloseOutput(Item, FOutStream);
+        end;
+        // remove the partially written file of a terminated extraction
+        if not Complete then
+          DeleteFile(OutputFileName);
+        end;
+      if Complete and not (Item.IsDirectory and Flat) then
+        begin
+        if (Length(FLocalOS2EA)>0) and Assigned(FOnOS2ExtendedAttributes) then
+          FOnOS2ExtendedAttributes(Self, Item, FLocalOS2EA);
+        SetAttributes;
+        end;
       end;
-    if Complete then
-      SetAttributes;
-    end;
-
-  if IsOpenedHere then
-    CloseInput;
+  Finally
+    FLocalOS2EA:=nil;
+    if IsOpenedHere then
+      CloseInput;
+  end;
 end;
+
+// Returns the directory depth reached by walking aPath from depth aStart; -1 if it goes above depth 0.
+function WalkDepth(const aPath: RawByteString; aStart: Integer): Integer;
+
+var
+  lStart, lEnd: Integer;
+  lSegment: RawByteString;
+
+begin
+  Result:=aStart;
+  lStart:=1;
+  while lStart<=Length(aPath) do
+    begin
+    lEnd:=lStart;
+    while (lEnd<=Length(aPath)) and (aPath[lEnd]<>'/') and (aPath[lEnd]<>DirectorySeparator) do
+      Inc(lEnd);
+    lSegment:=Copy(aPath,lStart,lEnd-lStart);
+    if lSegment='..' then
+      begin
+      Dec(Result);
+      if Result<0 then
+        Exit(-1);
+      end
+    else if (lSegment<>'') and (lSegment<>'.') then
+      Inc(Result);
+    lStart:=lEnd+1;
+    end;
+end;
+
+
+// Returns True if aPath starts at a root directory or a drive.
+function IsAbsoluteName(const aPath: RawByteString): Boolean;
+
+begin
+  Result:=(aPath<>'') and ((aPath[1]='/') or (aPath[1]=DirectorySeparator) or (ExtractFileDrive(aPath)<>''));
+end;
+
+
+procedure TUnZipper.CheckSafePath(Item: TFullZipFileEntry; const aRelativeName: RawByteString);
+
+{$IFDEF UNIX}
+var
+  lPos: Integer;
+  lInfo: Stat;
+  lPath: RawByteString;
+{$ENDIF}
+
+begin
+  if ((FOutputPath='') and IsAbsoluteName(aRelativeName)) or (WalkDepth(aRelativeName,0)<0) then
+    raise EZipError.CreateFmt(SErrUnsafePath,[Item.ArchiveFileName]);
+{$IFDEF UNIX}
+  for lPos:=1 to Length(aRelativeName) do
+    if (aRelativeName[lPos]='/') and (lPos>1) then
+      begin
+      lPath:=FOutputPath+Copy(aRelativeName,1,lPos-1);
+      if (fpLstat(PAnsiChar(lPath),lInfo)=0) and fpS_ISLNK(lInfo.st_mode) then
+        raise EZipError.CreateFmt(SErrPathThroughLink,[Item.ArchiveFileName,lPath]);
+      end;
+  // An existing link in place of the entry is replaced, not written through
+  lPath:=FOutputPath+aRelativeName;
+  if (fpLstat(PAnsiChar(lPath),lInfo)=0) and fpS_ISLNK(lInfo.st_mode) then
+    fpUnlink(PAnsiChar(lPath));
+{$ENDIF}
+end;
+
+
+{$IFDEF UNIX}
+procedure TUnZipper.CheckSafeLinkTarget(Item: TFullZipFileEntry; const aRelativeName, aTarget: RawByteString);
+
+begin
+  if IsAbsoluteName(aTarget) or (WalkDepth(aTarget,WalkDepth(ExtractFilePath(aRelativeName),0))<0) then
+    raise EZipError.CreateFmt(SErrUnsafeLinkTarget,[Item.ArchiveFileName,aTarget]);
+end;
+{$ENDIF}
+
 
 Function TUnZipper.IsMatch(I : TFullZipFileEntry) : Boolean;
 
@@ -3281,6 +3634,7 @@ begin
   TStringlist(FFiles).Sorted:=True;
   FEntries:=TFullZipFileEntries.Create(TFullZipFileEntry);
   FOnPercent:=1;
+  FExtractOS2ExtendedAttributes:=True;
 end;
 
 procedure TUnZipper.Clear;

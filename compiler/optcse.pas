@@ -849,50 +849,75 @@ unit optcse;
       end;
 
 
+    { returns true if n loads the address of a VMT and if keeping this address in a register might be useful }
+    function CSEOnVMTAddr(n : tnode) : Boolean;
+      begin
+        Result:=(n.nodetype=loadvmtaddrn) and (tloadvmtaddrnode(n).left.nodetype=typen) and
+          (is_class(tloadvmtaddrnode(n).left.resultdef) or is_object(tloadvmtaddrnode(n).left.resultdef))
+{$if not(defined(aarch64) or defined(sparc) or defined(sparc64) or defined(riscv))}
+          and (cs_create_pic in current_settings.moduleswitches)
+{$endif not(defined(aarch64) or defined(sparc) or defined(sparc64) or defined(riscv))}
+          ;
+      end;
+
+
+    { adds addweight to the weight of the entry for n, the entry is created if needed,
+      returns true if there was already an entry }
+    function addconstweight(consts : pconstentries;n : tnode;addweight : TCGInt) : Boolean;
+      var
+        i : Integer;
+      begin
+        result:=true;
+        for i:=0 to High(consts^) do
+          if tnode(consts^[i].valuenode).isequal(n) then
+            begin
+              inc(consts^[i].weight,addweight);
+              exit;
+            end;
+        result:=false;
+        SetLength(consts^,length(consts^)+1);
+        with consts^[high(consts^)] do
+          begin
+            valuenode:=n.getcopy;
+            valuenode.fileinfo:=current_procinfo.entrypos;
+            weight:=addweight;
+          end;
+      end;
+
+
     function collectconsts(var n:tnode; arg: pointer) : foreachnoderesult;
       var
         consts: pconstentries;
-        found: Boolean;
-        i: Integer;
       begin
         result:=fen_true;
         consts:=pconstentries(arg);
-        if ((n.nodetype=realconstn)
+        { no code is generated for the method pointer itself, self and the VMT entry
+          are separate nodes, so compensate that the method pointer is visited as well }
+        if (n.nodetype=calln) and assigned(tcallnode(n).methodpointer) and
+          CSEOnVMTAddr(tcallnode(n).methodpointer) then
+          addconstweight(consts,tcallnode(n).methodpointer,-1)
+        else if CSEOnVMTAddr(n) then
+          addconstweight(consts,n,1)
+        else if ((n.nodetype=realconstn)
 {$ifdef x86}
           { x87 consts would end up in memory, so loading them in temps. makes no sense }
           and use_vectorfpu(n.resultdef)
 {$endif x86}
+          { a real constant whose address or the address of a part of it might
+            be taken (e.g. it is passed to a constref parameter of an inlined
+            routine) must stay in memory: a temp which might be put into a
+            register results in an internal error or in storing the register
+            into memory for each use; make_not_regable marks such a constant,
+            inlining copies the mark }
+          and not(nf_address_taken in n.flags)
           ) or
           CSEOnReference(n) then
           begin
-            found:=false;
-            i:=0;
-            for i:=0 to High(consts^) do
-              begin
-                if tnode(consts^[i].valuenode).isequal(n) then
-                  begin
-                    found:=true;
-                    break;
-                  end;
-              end;
-            if found then
-              begin
-                inc(consts^[i].weight);
-
-                { non-sectioned threadvars really hurt so do more aggressive cse on them }
-                if not(tf_section_threadvars in target_info.flags) and (n.nodetype=loadn) and (tloadnode(n).symtableentry.typ=staticvarsym) and (vo_is_thread_var in tstaticvarsym(tloadnode(n).symtableentry).varoptions) then
-                  inc(consts^[i].weight);
-              end
-            else
-              begin
-                SetLength(consts^,length(consts^)+1);
-                with consts^[high(consts^)] do
-                  begin
-                    valuenode:=n.getcopy;
-                    valuenode.fileinfo:=current_procinfo.entrypos;
-                    weight:=1;
-                  end;
-              end;
+            { non-sectioned threadvars really hurt so do more aggressive cse on them }
+            if addconstweight(consts,n,1) and not(tf_section_threadvars in target_info.flags) and
+              (n.nodetype=loadn) and (tloadnode(n).symtableentry.typ=staticvarsym) and
+              (vo_is_thread_var in tstaticvarsym(tloadnode(n).symtableentry).varoptions) then
+              addconstweight(consts,n,1);
           end;
       end;
 
@@ -902,7 +927,9 @@ unit optcse;
         hp: tnode;
       begin
         result:=fen_true;
-        if tnode(pconstentry(arg)^.valuenode).isequal(n) then
+        if tnode(pconstentry(arg)^.valuenode).isequal(n) and
+          { see collectconsts, isequal ignores the flags }
+          not((n.nodetype=realconstn) and (nf_address_taken in n.flags)) then
           begin
             { shall we take the address? }
             if CSEOnReference(pconstentry(arg)^.valuenode) then
@@ -983,11 +1010,16 @@ unit optcse;
         rootblock:=nil;
         { estimate how many int registers can be used }
         if pi_do_call in current_procinfo.flags then
-          max_int_regs_assigned:=length(paramanager.get_saved_registers_int(current_procinfo.procdef.proccalloption))
-          { we store only addresses, so take care of the relation between address sizes and register sizes }
-            div max(sizeof(PtrUInt) div sizeof(ALUUInt),1)
-          { heuristics, just use a quarter of all registers at maximum }
-            div 4
+          begin
+            max_int_regs_assigned:=length(paramanager.get_saved_registers_int(current_procinfo.procdef.proccalloption))
+            { we store only addresses, so take care of the relation between address sizes and register sizes }
+              div max(sizeof(PtrUInt) div sizeof(ALUUInt),1);
+            { heuristics, just use half of all registers at maximum if there are enough, else only a quarter }
+            if max_int_regs_assigned>=8 then
+              max_int_regs_assigned:=max_int_regs_assigned div 2
+            else
+              max_int_regs_assigned:=max_int_regs_assigned div 4;
+          end
         else
           max_int_regs_assigned:=max(first_int_imreg div 4,1);
 {$if defined(x86) or defined(aarch64) or defined(arm)}
@@ -1020,7 +1052,7 @@ unit optcse;
                 then
                   begin
                     if fpu_regs_assigned>=max_fpu_regs_assigned then
-                      break;
+                      continue;
                     old_current_filepos:=current_filepos;
                     current_filepos:=current_procinfo.entrypos;
                     if not(assigned(createblock)) then
@@ -1038,14 +1070,14 @@ unit optcse;
                      foreachnodestatic(pm_postprocess,rootnode,@replaceconsts,@constentries[i]);
                      inc(fpu_regs_assigned);
                   end
-                else if CSEOnReference(constentries[i].valuenode) and
+                else if (CSEOnReference(constentries[i].valuenode) or CSEOnVMTAddr(constentries[i].valuenode)) and
                    { if there is a call, we need most likely to save/restore a register }
                   ((constentries[i].weight>2) or
                   ((constentries[i].weight>1) and not(pi_do_call in current_procinfo.flags)))
                 then
                   begin
                     if int_regs_assigned>=max_int_regs_assigned then
-                      break;
+                      continue;
                     old_current_filepos:=current_filepos;
                     current_filepos:=current_procinfo.entrypos;
                     if not(assigned(createblock)) then
@@ -1054,11 +1086,22 @@ unit optcse;
                         createblock:=internalstatements(creates);
                         deleteblock:=internalstatements(deletes);
                       end;
-                     constentries[i].temp:=ctempcreatenode.create(cpointerdef.getreusable(constentries[i].valuenode.resultdef),
-                       voidpointertype.size,tt_persistent,true);
-                     addstatement(creates,constentries[i].temp);
-                     addstatement(creates,cassignmentnode.create_internal(ctemprefnode.create(constentries[i].temp),
-                       caddrnode.create_internal_nomark(constentries[i].valuenode)));
+                     if CSEOnVMTAddr(constentries[i].valuenode) then
+                       begin
+                         constentries[i].temp:=ctempcreatenode.create(constentries[i].valuenode.resultdef,
+                           constentries[i].valuenode.resultdef.size,tt_persistent,true);
+                         addstatement(creates,constentries[i].temp);
+                         addstatement(creates,cassignmentnode.create_internal(ctemprefnode.create(constentries[i].temp),
+                           constentries[i].valuenode));
+                       end
+                     else
+                       begin
+                         constentries[i].temp:=ctempcreatenode.create(cpointerdef.getreusable(constentries[i].valuenode.resultdef),
+                           voidpointertype.size,tt_persistent,true);
+                         addstatement(creates,constentries[i].temp);
+                         addstatement(creates,cassignmentnode.create_internal(ctemprefnode.create(constentries[i].temp),
+                           caddrnode.create_internal_nomark(constentries[i].valuenode)));
+                       end;
                      addstatement(deletes,ctempdeletenode.create(constentries[i].temp));
                      current_filepos:=old_current_filepos;
                      foreachnodestatic(pm_postprocess,rootnode,@replaceconsts,@constentries[i]);

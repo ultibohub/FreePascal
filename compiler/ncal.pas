@@ -949,7 +949,8 @@ implementation
         initstat,
         finistat: tstatementnode;
         finiblock: tblocknode;
-        paratemp: ttempcreatenode;
+        paratemp,
+        memtemp: ttempcreatenode;
         arraysize,
         arraybegin: tnode;
         lefttemp: ttempcreatenode;
@@ -1049,16 +1050,28 @@ implementation
                      arraybegin:=left.getcopy;
                      arraysize:=geninlinenode(in_sizeof_x,false,left);
                    end;
+                 { the memory for the copy is that of a string in a temp, so the
+                   implicit finally of the current routine frees it when the
+                   call raises an exception, as that of the callee does where
+                   the callee makes the copy. One byte more than needed, so
+                   that a copy of no bytes has an address too:
+                     setlength(memtemp,sizeof(para)+1) }
+                 memtemp:=ctempcreatenode.create(cansistringtype,cansistringtype.size,tt_persistent,false);
+                 addstatement(initstat,memtemp);
+                 addstatement(initstat,
+                   geninlinenode(in_setlength_x,false,
+                     ccallparanode.create(
+                       caddnode.create_internal(addn,arraysize.getcopy,genintconstnode(1)),
+                       ccallparanode.create(ctemprefnode.create(memtemp),nil)
+                     )
+                   )
+                 );
+                 { paratemp:=pointer(memtemp) }
                  addstatement(initstat,paratemp);
-                 { paratemp:=getmem(sizeof(para)) }
                  addstatement(initstat,
                    cassignmentnode.create(
                      ctemprefnode.create(paratemp),
-                     ccallnode.createintern('fpc_getmem',
-                       ccallparanode.create(
-                         arraysize.getcopy,nil
-                       )
-                     )
+                     ctypeconvnode.create_internal(ctemprefnode.create(memtemp),voidpointertype)
                    )
                  );
                  { move(para,temp,sizeof(arr)) (no "left.getcopy" below because
@@ -1090,14 +1103,9 @@ implementation
                    assember functions (and we can't know that 100% certain here,
                    e.g. in case of external declarations) (*) }
 
-                 { free the memory again after the call: freemem(paratemp) }
-                 addstatement(finistat,
-                   ccallnode.createintern('fpc_freemem',
-                     ccallparanode.create(
-                       ctemprefnode.create(paratemp),nil
-                     )
-                   )
-                 );
+                 { free the memory again after the call }
+                 addstatement(finistat,cnodeutils.finalize_data_node(ctemprefnode.create(memtemp)));
+                 addstatement(finistat,ctempdeletenode.create(memtemp));
                  { replace the original parameter with a dereference of the
                    temp typecasted to the same type as the original parameter
                    (don't free left, it has been reused above) }
@@ -1218,6 +1226,9 @@ implementation
          n:=tcallparanode(inherited dogetcopy);
          n.callparaflags:=callparaflags;
          n.originalindex:=originalindex;
+         { determined in the first pass of the call, which its copy does not get again }
+         n.fcontains_stack_tainting_call_cached:=fcontains_stack_tainting_call_cached;
+         n.ffollowed_by_stack_tainting_call_cached:=ffollowed_by_stack_tainting_call_cached;
          n.parasym:=parasym;
          n.fparainit:=initcopy;
          if assigned(fparacopyback) then
@@ -1452,6 +1463,7 @@ implementation
                      begin
                        { force variant array }
                        include(tarrayconstructornode(left).arrayconstructornodeflags,acnf_forcevaria);
+                       tarrayconstructornode(left).call_procvars;
                      end
                     else
                      begin
@@ -2214,10 +2226,14 @@ implementation
          begin
            n.varargsparas:=tvarargsparalist.create(true);
            n.varargsparas.capacity:=varargsparas.count;
+           { the copy of a call whose first pass is done does not get another one, which
+             would determine the locations }
+           n.varargsparas.copyinfo(varargsparas);
            for i:=0 to varargsparas.count-1 do
              begin
                hp:=tparavarsym(varargsparas[i]);
                hpn:=cparavarsym.create(hp.realname,hp.paranr,hp.varspez,hp.vardef,[]);
+               hpn.paraloc[callerside]:=hp.paraloc[callerside].getcopy;
                n.varargsparas.add(hpn);
                para:=tcallparanode(n.left);
                while assigned(para) do
@@ -3225,6 +3241,17 @@ implementation
                 begin
                   { Output variable }
                   outnode := para.left;
+                  { the destination of an ansistring has the type of the
+                    parameter (RawByteString) here, so the constant would get
+                    the code page of the default ansistring type: fold only
+                    if the code page passed to the helper is the same }
+                  if is_ansistring(outnode.resultdef) then
+                    begin
+                      para := GetParaFromIndex(paracount - 4);
+                      if not(assigned(para) and is_constintnode(para.left) and
+                        (tordconstnode(para.left).value = getansistringdef.encoding)) then
+                        exit;
+                    end;
                   para := GetParaFromIndex(paracount - 2);
 
                   if Assigned(para) then
